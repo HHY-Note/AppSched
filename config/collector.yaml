@@ -1,0 +1,53 @@
+experiment:
+  name: first                       # 两端沿用同一实验编号
+  output_dir: results               # 相对于采集器启动目录
+  flush_interval_ms: 100            # 每批完成请求的导出间隔
+
+mysql_workload:
+  executable: build/bin/mysql_workload
+  collect_work: true                # 在线事务和分析作业
+  collect_requests: true            # 客户端 SQL
+
+mysql:
+  classifier_config: mysql_classifier.yaml
+
+  request:
+    enabled: true                   # 先启动服务端采集器，再启动分类器
+
+  cpu:
+    enabled: true                   # 按请求统计运行、就绪和阻塞时间
+    collect_wakeup: false           # 诊断时单独记录命令读取期间的唤醒与首次运行
+
+  lock:
+    enabled: false                  # InnoDB 数据锁等待路径
+    collect_dependency: false       # 采样等待者与阻塞者的关系
+    interval_ms: 100
+
+  block:
+    enabled: false
+    collect_file: true              # 请求线程对普通文件的读、写和同步
+    collect_device: true            # 整机块设备请求的排队和处理时间
+
+  userspace:
+    enabled: false
+    collect_parse: true             # SQL 解析
+    collect_execute: true           # SQL 命令执行
+    collect_commit: true            # 存储引擎提交
+    collect_redo: false             # 诊断日志等待时开启
+    collect_binlog: false           # binlog 同步
+    collect_page: false             # 数据页访问，调用频率高
+    collect_event_wait: false       # 诊断 InnoDB 内部事件等待时开启
+
+  offcpu:
+    enabled: false
+    user_stack: true                # 记录用户态栈
+    kernel_stack: true              # 记录内核态栈
+    min_blocked_us: 100             # 只输出达到该时长的阻塞
+
+  background:
+    enabled: false                  # 后台线程、I/O 等待和 InnoDB 状态
+    interval_ms: 1000
+
+  scheduler:
+    enabled: false                  # 先启动采集器，再启动 AppSched 调度器
+    interval_ms: 1000

@@ -1,0 +1,26 @@
+# 复用分类器配置中的 pid_file 和 bpffs_root，路径相对于本文件。
+classifier:
+  config: mysql_classifier.yaml
+  module: mysql
+
+# 权重在启动时确定。所有时间参数以微秒为单位。
+latency:
+  weight: 200                # 响应型权重
+  slice_us: 1000             # 基础时间片
+  burst_us: 2000             # 有竞争时连续续跑的预算
+  max_debt_us: 1000          # 允许领先 BATCH 的虚拟运行时间
+
+batch:
+  weight: 100                   # 吞吐型、普通型和未登记线程共享
+  min_epoch_us: 1000            # 初始连续运行额度
+  max_epoch_us: 8000            # 连续运行额度上限
+  round_us: 16000               # 按同类可运行线程数限制单次额度
+  min_run_us: 500               # 两次响应型运行之间对 BATCH 的最短运行保护
+  preempt_granularity_us: 500   # 同类线程之间的让行粒度
+
+balance:
+  scan: 8                    # 每次最多检查 0 至 32 个其他 CPU，0 关闭主动扫描
+  cooldown_us: 500           # 迁移后避免立即再次迁移
+  same_llc_us: 250           # 同一末级缓存内的迁移代价
+  same_node_us: 500          # 同一 NUMA 节点内跨缓存的迁移代价
+  remote_node_us: 1000       # 跨 NUMA 节点的迁移代价

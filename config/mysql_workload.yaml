@@ -1,0 +1,36 @@
+# 初始化程序和负载程序共用。远程连接时将 host 改为 MySQL 服务器的地址。
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  database: sched_database
+  user: sched_user
+  password: 'Q8!mIYGyN2Ol4SmJTC0O16'
+
+runner:
+  workload_mode: MIX             # OLTP、OLAP、MIX
+  arrival_mode: OPEN             # OPEN 按计划提交，CLOSED 完成后立即执行下一项
+  warmup_seconds: 60
+  duration_seconds: 300
+  seed: 2026
+
+oltp:
+  workers: 32                    # 单独运行 OLTP 时的连接数
+  transactions_per_second: 100   # OPEN 每秒提交的完整事务数
+  queue_capacity: 4096           # OPEN 等待队列容量
+  tasks:                         # 只执行列出的业务，比例之和为 100
+    query_order_status: 50
+    query_order_detail: 30
+    update_delivery_slot: 20     # 循环修改已付款订单的配送时段
+
+olap:
+  workers: 8                     # 单独运行 OLAP 时的连接数
+  jobs_per_minute: 2             # OPEN 每分钟提交的完整分析作业数
+  queue_capacity: 32
+  range_days: 30                 # 作业总天数
+  batch_days: 1                  # 每条 SQL 统计的天数
+  tasks:                         # 还可选 sales_summary、product_sales
+    category_sales: 100
+
+mix:
+  oltp_workers: 28               # MIX 只替换两组工作线程数
+  olap_workers: 4

@@ -1,0 +1,12 @@
+dataset:
+  seed: 2026
+  customers: 10000
+  products: 1000
+  categories: 20
+  orders: 100000
+  min_items_per_order: 1
+  max_items_per_order: 5
+  end_date: '2026-01-01'         # 数据截止日期，不含当天
+  history_days: 365              # 数据集覆盖的总天数，包含近期订单
+  recent_days: 30                # 最近多少天用于在线业务
+  recent_percent: 25             # 近期订单占全部订单的百分比

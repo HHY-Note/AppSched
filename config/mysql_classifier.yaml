@@ -1,0 +1,23 @@
+mysql:
+  # 按实验机上的实际安装位置和 MySQL 的 pid_file 修改。
+  mysqld_path: /usr/sbin/mysqld
+  pid_file: /run/mysqld/mysqld.pid
+  bpffs_root: /sys/fs/bpf
+
+  # 分类器登记已有线程，锁依赖和后台采样也使用这组本机连接参数。
+  connection:
+    socket: /run/mysqld/mysqld.sock        # 与 pid_file 对应同一个实例
+    user: sched_user                       # 按启用的采集项授予 Performance Schema 查询权限
+    password_env: APPSCHED_MYSQL_PASSWORD  # 保存密码的环境变量名
+
+  rules:
+    OLTP: LATENCY                   # 在线请求
+    OLAP: THROUGHPUT                # 仅在分析请求执行期间生效
+    ACCEPTOR: LATENCY               # 监听并接收新连接
+    CONNECTION: LATENCY             # 连接初始化、等待命令及命令返回后的默认类别
+    REDO: LATENCY                   # Redo 写入、刷盘和两类完成通知
+    LOG: DEFAULT                    # 检查点等其他日志工作
+    FLUSH: DEFAULT                  # 数据页刷新
+    PURGE: DEFAULT                  # 历史版本清理
+    IO: DEFAULT                     # 数据页读写
+    UNKNOWN: DEFAULT                # 未识别的线程
