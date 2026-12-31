@@ -4,16 +4,15 @@
 // 仅记录进入已选 MySQL 函数的请求。
 REQUEST_TABLE(userspace_map, stages);
 
-// 一个入口程序处理所有已配置的函数。
-SEC("uprobe")
-int stage_enter(struct pt_regs *ctx)
+// 按挂载时设置的阶段编号记录当前请求的函数入口。
+static __always_inline void record_stage(struct pt_regs *ctx)
 {
     const struct request_key *key = current_request();    // 当前请求
     if (!key)
-        return 0;
+        return;
     __u64 i = bpf_get_attach_cookie(ctx);    // 函数所属阶段
     if (i >= STAGE_COUNT)
-        return 0;
+        return;
     struct stages *s = bpf_map_lookup_elem(&userspace_map, key);    // 本请求累计记录
     if (s) {
         enter_span(&s->stage[i], bpf_ktime_get_ns());
@@ -23,6 +22,15 @@ int stage_enter(struct pt_regs *ctx)
         if (bpf_map_update_elem(&userspace_map, key, &first, BPF_NOEXIST))
             __sync_fetch_and_add(&insert_failures, 1);
     }
+}
+
+// 保护首次建表时暂存在探针栈上的阶段记录。
+SEC("uprobe")
+int stage_enter(struct pt_regs *ctx)
+{
+    bpf_preempt_disable();
+    record_stage(ctx);
+    bpf_preempt_enable();
     return 0;
 }
 

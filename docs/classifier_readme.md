@@ -8,7 +8,7 @@
 
 | 启动方式 | 分类器负责的表 | 每条命令的处理 |
 | --- | --- | --- |
-| 直接启动分类器 | `thread_map` | 命令入口按业务类型分类，返回时恢复连接工作线程的默认类别 |
+| 直接启动分类器 | `thread_map` | 命令入口按业务类型分类，专用连接保留类别，混用连接在命令返回时恢复默认类别 |
 | 开启 `mysql.request.enabled`，先启动服务端采集器，再启动分类器 | `thread_map`、`context_map` | 执行相同的分类操作，另按任务号和请求号登记请求，返回时结束计时 |
 
 当前实验面向 Linux x86-64、MySQL 8.4 经典协议和一连接一线程模型。已有线程由用户态查询 MySQL 后登记，运行期间的变更由 eBPF 事件更新。两条路径共用一份分类规则，统一使用 32 位 Linux TID 标识线程。
@@ -69,6 +69,7 @@ classifiers:
 | `connection.socket` | [初始化连接](https://dev.mysql.com/doc/c-api/8.4/en/mysql-real-connect.html)使用的本机 Unix 套接字 |
 | `connection.user` | 查询线程表的账号，示例为 `sched_user` |
 | `connection.password_env` | 保存密码的环境变量名，示例为 `APPSCHED_MYSQL_PASSWORD`。配置文件不保存密码 |
+| `dedicated_connections` | 示例设为 `true`，适用于 OLTP 与 OLAP 分用长连接的负载。共用连接池时设为 `false`，省略此项也按 `false` 处理 |
 | `rules` | 将业务类型和线程角色映射为通用调度类别 |
 
 MySQL 8.4 的三个 C++ 函数符号集中在 `mysql.cpp` 内。`attach_uprobe` 将服务端路径、目标符号和探针位置交给 libbpf。更换 MySQL 构建版本时，需要核对实际二进制中的符号及参数布局。目标程序如果没有保留相应符号，按名称挂载会失败。
@@ -95,7 +96,7 @@ classifier
 
 `configure_bpf()` 使用 `bpf_obj_get()` 打开 `<bpffs_root>/appsched-<PID>-requests`。如果表已存在，调用 `bpf_map__reuse_fd()` 让分类探针引用这张表，并在加载前将 `track_requests` 置为 1。分类器不会再创建另一张请求表。
 
-如果该路径不存在，分类器关闭 `context_map`、`request_map` 和请求失败计数区的自动创建。`read_tags()` 找到业务类型就返回。`request_end` 始终挂载，负责在命令返回时恢复连接类别。单独运行分类器时，它不访问请求表。
+若请求表不存在，分类器关闭 `context_map`、`request_map` 和请求失败计数区的自动创建。`read_tags()` 找到业务类型就返回。专用连接只做分类时，`configure_bpf()` 还关闭 `request_end` 的自动加载，`attach_probes()` 跳过该返回探针。混用连接仍需在命令返回时恢复默认类别。
 
 ### 2.2 为什么先挂载探针
 
@@ -141,7 +142,7 @@ WHERE THREAD_OS_ID > 0;
 | 角色 | 启动时的 MySQL 名称示例 | 运行时的识别依据 | 默认类别 |
 | --- | --- | --- | --- |
 | `ACCEPTOR` | `thread/sql/main` | Linux 下接收普通连接的 MySQL 主线程 | `LATENCY` |
-| `CONNECTION` | `thread/sql/one_connection` | 分配新线程、接手连接或命令返回 | `LATENCY` |
+| `CONNECTION` | `thread/sql/one_connection` | 新建或接手连接、无标签命令、混用连接的命令返回 | `LATENCY` |
 | `REDO` | `thread/innodb/log_writer_thread` 等四个线程 | 按下表精确匹配 | `LATENCY` |
 | `LOG` | `thread/innodb/log_checkpointer_thread` | 匹配 `ib_log_` 前缀的其他线程 | `DEFAULT` |
 | `FLUSH` | `thread/innodb/page_flush_thread` | `ib_pg_flush` 前缀 | `DEFAULT` |
@@ -183,7 +184,7 @@ WHERE THREAD_OS_ID > 0;
 
 ## 4. eBPF 如何维护运行期间的分类
 
-[mysql.bpf.c](../classifier/mysql/mysql.bpf.c) 监听三个内核事件，另在 MySQL 的三个函数上挂载五个用户态探针。每个 MySQL 实例只加载一份分类器。`current_mysql_tid()` 用进程号筛选实例，返回当前线程的 TID。
+[mysql.bpf.c](../classifier/mysql/mysql.bpf.c) 监听三个内核事件，另在 MySQL 的三个函数上按需挂载四个或五个用户态探针。每个 MySQL 实例只加载一份分类器。`current_mysql_tid()` 用进程号筛选实例，返回当前线程的 TID。
 
 | 触发事件 | 处理函数 | 操作 |
 | --- | --- | --- |
@@ -193,7 +194,7 @@ WHERE THREAD_OS_ID > 0;
 | `task_rename` | `rename_thread` | 识别 InnoDB 后台角色，未匹配到角色时保留原类别 |
 | `thd_prepare_connection` 入口 | `connection_begin` | 认证前为接手连接的工作线程设置 `CONNECTION` |
 | `dispatch_command` 入口 | `request_begin` | 按本条命令的业务标签分类，开启采集且编号有效时登记请求 |
-| `dispatch_command` 返回 | `request_end` | 开启采集时先结束请求，再按 `CONNECTION` 恢复线程类别 |
+| `dispatch_command` 返回 | `request_end` | 开启请求采集时结束当前记录。仅混用连接恢复 `CONNECTION` |
 | `sched_process_exit` | `thread_exit` | 结束尚未返回的请求，删除线程记录 |
 
 ### 4.1 新建和复用工作线程
@@ -204,13 +205,14 @@ Linux 下，MySQL 主线程在 [connection_event_loop()](https://github.com/mysq
 
 `accepting` 只表示目标实例的主监听线程是否处于这一函数内。它是分类器内部的一个布尔变量，由 libbpf 放在 `.data` 中，不需要按连接或请求创建记录。
 
-有空闲线程时，监听线程把连接放入队列并发出通知。[缓存线程醒来后](https://github.com/mysql/mysql-server/blob/8.4/sql/conn_handler/connection_handler_per_thread.cc#L131-L165)自行领取连接。监听线程发出通知时没有指定目标 TID。已登记的工作线程等待复用期间保留 `CONNECTION` 类别。分类器启动前已经进入缓存的线程可能不在 MySQL 线程表中，这类线程接手连接后会在 `thd_prepare_connection()` 入口完成登记。
+有空闲线程时，监听线程把连接放入队列并发出通知。[缓存线程醒来后](https://github.com/mysql/mysql-server/blob/8.4/sql/conn_handler/connection_handler_per_thread.cc#L131-L165)自行领取连接。监听线程发出通知时没有指定目标 TID。接手新连接时，`connection_begin()` 将旧类别重置为 `CONNECTION`。分类器启动前已经进入缓存的线程可能不在 MySQL 线程表中，这类线程接手连接后会在 `thd_prepare_connection()` 入口完成登记。
 
 ### 4.2 已建立连接上的请求
 
-同一条长连接由同一个工作线程反复调用 `do_command()` 读取命令。线程等待下一条请求时使用 `CONNECTION`，默认按响应型调度。它在获得 CPU 并读完命令后，才会进入 `dispatch_command()`。此时分类器可以读取实际的业务属性。
+同一条长连接由同一个工作线程反复调用 `do_command()`。首次唤醒时尚未读到请求，线程按 `CONNECTION` 调度。进入 `dispatch_command()` 后，分类器可以读取命令携带的业务属性。
 
-分析请求从识别到 OLAP 标签起使用吞吐型类别，执行期间即使因 I/O 或锁等待而睡眠，也会保持这个类别。命令返回后立即恢复连接默认类别。下一条命令到达时，即使仍是 OLAP，也先按连接默认类别唤醒。负载端只发送正常业务所需的请求，分类器不要求额外声明连接用途。
+- **分用长连接。** 负载程序的每条连接只处理一类业务。识别首条报表 SQL 后，线程在命令之间保持吞吐型，下一次唤醒就按 BATCH 参与调度。在线连接同理。入口仍逐条核对标签，标签改变时按实际业务更新，无有效标签时恢复 `CONNECTION`。
+- **混用连接。** 关闭 `dedicated_connections`，命令结束就恢复 `CONNECTION`。若误用专用模式，业务改变后的首次唤醒会沿用上一条命令的类别，直到命令入口才能更正。
 
 ## 5. 业务 Map 与线程类别变化
 
@@ -222,7 +224,7 @@ Linux 下，MySQL 主线程在 [connection_event_loop()](https://github.com/mysq
 | `context_map` | 分类器 | Linux TID | `request_key`，TID、请求号和任务号，16 字节 | 16,384 |
 | `request_map` | 服务端采集器 | `request_key`，16 字节 | `request_stats`，命令起止时间、业务类型和类别，24 字节 | 65,536 |
 
-以 TID 1001 的一条长连接为例。是否开启采集不影响分类结果，只有开启采集时才有第三列的记录。
+以下示例开启 `dedicated_connections`，特意在同一连接切换业务，展示重新识别和恢复默认类别的时机。只有开启请求采集时才有第三列的记录。
 
 | 事件 | `thread_map[1001]` 中的类别 | `context_map[1001]` 中的请求键（TID、请求号、任务号） |
 | --- | --- | --- |
@@ -231,14 +233,14 @@ Linux 下，MySQL 主线程在 [connection_event_loop()](https://github.com/mysq
 | 在线查询返回 | `TASK_LATENCY` | 无 |
 | 分析请求开始 | `TASK_THROUGHPUT` | `(1001, 1, 702)` |
 | 分析请求等待 I/O 后再次唤醒 | `TASK_THROUGHPUT` | `(1001, 1, 702)` |
-| 分析请求返回 | `TASK_LATENCY` | 无 |
+| 分析请求返回，等待下一条命令 | `TASK_THROUGHPUT` | 无 |
 | 执行未带业务标签的命令 | `TASK_LATENCY` | 无 |
 | 下一条在线查询开始 | `TASK_LATENCY` | `(1001, 1, 703)` |
 | 连接断开，线程留在缓存 | `TASK_LATENCY` | 无 |
 | 线程接手新连接并初始化成功 | `TASK_LATENCY` | 无 |
 | 线程退出 | 删除记录 | 无 |
 
-`set_class()` 仅在首次登记或调度类别变化时写表。默认规则下，OLTP 请求的入口和返回不会反复改写相同的类别。OLAP 请求需要在入口和返回时各切换一次。调度器在下一次查表时看到变化，已经入队的线程不会因写表自动迁移。
+`set_class()` 仅在首次登记或类别变化时写表。同一连接连续处理报表时，无需在每条 SQL 的入口和返回处来回切换。调度器在下次查表时看到变化，已经入队的线程不会因写表自动迁移。
 
 `context_map` 的查找键是 TID。值里也保留 TID，其他模块查到后就能直接使用完整的 `request_key`，无需在每次调度切换或函数调用时重新组装。
 
@@ -248,12 +250,14 @@ Linux 下，MySQL 主线程在 [connection_event_loop()](https://github.com/mysq
 
 以 TID 1001 执行任务 701 的第 1 条 SQL 为例。
 
-1. `request_begin()` 在 `dispatch_command()` 入口记录时间并读取业务标签，按配置确定类别。采集开启且两个编号有效时，调用 [request.bpf.h](../collector/mysql/request/request.bpf.h) 中的 `collect_request_begin()`。分类和采集共用一次属性解析。
+1. `request_begin()` 在 `dispatch_command()` 入口调用 `classify_request()`，记录时间、读取业务标签并确定类别。采集开启且两个编号有效时，调用 [request.bpf.h](../collector/mysql/request/request.bpf.h) 中的 `collect_request_begin()`。分类和采集共用一次属性解析。
 2. 采集函数以 `(1001, 1, 701)` 为键，在 `request_map` 中写入起始时间、业务类型和调度类别，`end_ns` 初始为零。登记成功后才将这个键写入 `context_map[1001]`。CPU、锁和文件读写探针以此查找各自的记录。
-3. 命令返回时，`collect_request_end()` 用 TID 查出请求键，找到请求记录，先删除 `context_map[1001]`，再填入 `end_ns`。随后恢复 `thread_map` 中的连接类别。请求记录中的 `task_class` 保持为命令入口识别出的类别。线程退出时，如仍有关联的命令，也会结束计时。SQL 是否执行成功以客户端响应为准。
+3. 命令返回时，`collect_request_end()` 用 TID 查出请求键，找到请求记录，先删除 `context_map[1001]`，再填入 `end_ns`。专用连接保留 `thread_map` 中的业务类别，混用连接恢复默认类别。请求记录中的 `task_class` 保持为命令入口识别出的类别。线程退出时，如仍有关联的命令，也会结束计时。SQL 是否执行成功以客户端响应为准。
 4. [服务端采集器](collector_readme.md)只导出 `end_ns` 非零的请求。逐请求模块各自完成输出后，主线程回收对应的 `request_map` 记录。MySQL 线程在上一条命令返回后即可继续执行下一条，不必等待导出。
 
 请求登记使用 `BPF_NOEXIST`。如果表已满或完整键重复，分类器不建立新的线程关联。如果线程关联未能写入，则撤销刚登记的请求。这样，其他模块能看到的请求都已在请求表中占有位置，命令结束时只需填写时间。
+
+在本项目测试的 x86-64 Linux 6.18.15 上，JIT 为命令入口探针分配了每 CPU 私有栈。探针被抢占后，同一 CPU 上的另一条连接可能覆盖栈中的 TID 和请求标签。`request_begin()` 用内核提供的 `bpf_preempt_disable()` 和 `bpf_preempt_enable()` 包住 `classify_request()`。所有分支都在返回 MySQL 前恢复抢占。SQL 执行期间允许正常调度。开启采集后，返回探针另行保护从读取结束时间到解除关联、写回时间的几步操作。加载这版分类器需要目标内核向该类 BPF 程序提供这两个 kfunc。
 
 开启采集后，`request_errors` 累计分类探针写入 `thread_map`、`request_map` 和 `context_map` 失败的次数。服务端把这个值写入 `metadata.json` 中 `request` 模块的 `map_insert_failures`。只运行分类器时不创建该计数区。
 
@@ -280,7 +284,9 @@ sudo --preserve-env=APPSCHED_MYSQL_PASSWORD build/bin/classifier config/classifi
 
 ## 8. 验证范围
 
-在双核软件虚拟机内使用 Linux 6.18.15 和 MySQL 8.4.13，通过本机套接字建立真实连接，分别运行单独分类、分类与采集及调度器联调、修改角色映射三组测试。
+在 D 组的独立功能测试中，对同一条 TCP 连接依次提交两条 OLAP、无标签命令、OLAP、OLTP、OLAP。专用模式下，返回后读到的类别依次为吞吐型、吞吐型、响应型、吞吐型、响应型和吞吐型。关闭专用模式后，六次均返回响应型。逐请求核对结果见连接分类实验（本地实验记录）。
+
+此前的混用连接测试在双核虚拟机中进行。使用 Linux 6.18.15 和 MySQL 8.4.13，通过本机套接字建立真实连接，分别运行单独分类、分类与采集及调度器联调、修改角色映射三组测试。
 
 - 对照 `performance_schema.threads` 和 `thread_map`，确认主监听线程和四个 Redo 线程为响应型。检查点、日志文件管理、刷页、Purge 和一般 I/O 线程保持普通型。
 - 使用独立的临时探针在 `sched_wakeup_new` 和首次 `sched_switch` 时读取新线程的类别。两组默认配置中，这两个时刻读到的都是 `LATENCY`。

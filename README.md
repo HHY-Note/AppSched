@@ -2,7 +2,9 @@
 
 **AppSched** 是一个面向 Linux 的 CPU 调度分析与优化框架。它利用 eBPF 将应用请求与线程调度事件关联起来，找出业务执行过程中等待 CPU 的时段，再通过 sched_ext 调整线程获得 CPU 的顺序和运行时间。
 
-**当前进度**　[数据初始化](docs/mysql_workload_init_readme.md)、[负载生成](docs/mysql_workload_readme.md)、[MySQL 线程分类](docs/classifier_readme.md)和[两端采集](docs/collector_readme.md)已完成小规模联调。[双类调度器](docs/scheduler_readme.md)已在 Linux 6.18.15 虚拟机中接入 MySQL 8.4，使用固定权重分配 CPU 时间。按业务进度调整预算、离线分析和正式性能对照实验尚未完成。
+**当前进度**　[数据初始化](docs/mysql_workload_init_readme.md)、[负载生成](docs/mysql_workload_readme.md)、[MySQL 线程分类](docs/classifier_readme.md)、[两端采集](docs/collector_readme.md)与[双类调度器](docs/scheduler_readme.md)已在 Linux 6.18.15 虚拟机和 MySQL 8.4 中完成联调及多轮对照实验。当前正式调度器采用固定权重 200∶100。
+
+**运行保护与跨负载验证**　连续变载实验的 9 个阶段中，在线事务 P99 均下降，降幅 29.6%～58.9%，平均完成时间在 8 个阶段改善，各阶段报表完成量保持一致。报表平均完成时间仍增加约 10.2%～16.7%，MySQL CPU 占用增加约 2.10～3.90 个百分点，周期突发负载的收益仍不稳定。以上结果仅适用于已测试条件，不代表长期过载或生产环境的性能保证。原始实验结果和分轮记录仅在本地保留。
 
 ## 研究场景
 
@@ -24,7 +26,7 @@
 实验前，`mysql_workload_init` 在已创建的实验库中建立业务表并生成数据。整体设计将负载生成、线程分类、性能采集和 CPU 调度分开，实验结束后由离线分析程序汇总结果。
 
 1. **生成业务负载。** `mysql_workload` 控制在线事务的到达速率和分析作业的提交时间，为每项业务及其中的每次 SQL 请求分配编号。
-2. **识别线程当前执行的业务。** `classifier` 启动 `mysql_classifier`。主监听线程、连接工作线程和四个负责 Redo 写入、刷盘及通知的线程默认按响应型调度。识别到 OLAP 标签后，工作线程在本条请求执行期间切换为吞吐型，命令返回后恢复连接默认类别。
+2. **识别线程当前执行的业务。** `classifier` 启动 `mysql_classifier`。主监听线程、新连接和负责 Redo 写入、刷盘及通知的四个线程按响应型调度。负载程序为 OLTP 和 OLAP 分别建立长连接。分类器逐条识别 SQL，让专用连接在下一次唤醒时继续使用已识别的类别。不同业务混用连接时，关闭 `mysql.dedicated_connections`，每条命令结束后恢复连接默认类别。
 3. **定位等待发生的位置。** `collector` 分别采集客户端的完整业务耗时和服务端的请求执行情况。借助线程调度事件，可以把一次慢事务追溯到具体 SQL 请求，查看执行线程的运行时间、就绪等待时间和阻塞时间。
 4. **调整 CPU 调度。** `scheduler` 读取分类器的 `thread_map`，每个 CPU 分别维护 LATENCY 和 BATCH 两个队列。响应型线程进入 LATENCY，吞吐型、普通型和未登记线程共用 BATCH。两类都有线程等待时，根据各自已获得的 CPU 时间安排运行顺序。
 5. **比较实验结果。** 计划由 `analysis` 关联客户端记录与服务端统计，比较不同负载和调度方案下的在线事务延迟、线程等待时间及分析作业进度。
@@ -122,6 +124,7 @@ AppSched/                               # 项目根目录
 │   ├── include/bpf/                    # libbpf 的公共头文件
 │   ├── generated/                      # 分类、采集和调度所用的 eBPF 对象与 Skeleton 头文件
 │   └── third_party/                    # 第三方源码编译中间文件
+├── process/                            # 本地按轮次记录优化依据、改动和实验结果（不纳入版本管理）
 ├── results/                            # 两端按实验编号分别保存记录和元数据
 ├── CMakeLists.txt                      # 项目构建规则
 ├── README.md                           # 项目目标、研究场景和目录说明

@@ -15,7 +15,7 @@ batch:
   min_epoch_us: 1000            # 初始连续运行额度
   max_epoch_us: 8000            # 连续运行额度上限
   round_us: 16000               # 按同类可运行线程数限制单次额度
-  min_run_us: 500               # 两次响应型运行之间对 BATCH 的最短运行保护
+  min_run_us: 500               # 普通和未登记线程的运行保护，吞吐型参与竞争时跳过
   preempt_granularity_us: 500   # 同类线程之间的让行粒度
 
 balance:

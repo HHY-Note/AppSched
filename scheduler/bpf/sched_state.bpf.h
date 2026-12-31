@@ -116,6 +116,12 @@ static __always_inline __u32 sched_class(__u32 source)
     return source == TASK_LATENCY ? CLASS_LATENCY : CLASS_BATCH;
 }
 
+// 从运行段来源还原调度类别，空闲 CPU 不计入任何一类。
+static __always_inline __u32 running_class(const struct cpu_ctx *cpu)
+{
+    return cpu->running_source == SOURCE_NR ? CLASS_NR : sched_class(cpu->running_source);
+}
+
 // 每个 CPU 使用两个相邻的自定义 DSQ 编号。
 static __always_inline __u64 dsq_id(__u32 cpu, __u32 cls)
 {

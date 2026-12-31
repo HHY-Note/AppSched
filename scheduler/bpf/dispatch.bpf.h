@@ -94,7 +94,7 @@ void BPF_PROG(sched_dispatch, __s32 id, struct task_struct *prev)
         return;
     struct task_ctx *task = NULL;    // 时间片耗尽但仍就绪的原线程
     __u32 current = CLASS_NR;        // 原线程的调度类别
-    if (prev && (prev->scx.flags & SCX_TASK_QUEUED) && cpu->running_class != CLASS_NR) {
+    if (prev && (prev->scx.flags & SCX_TASK_QUEUED) && cpu->running_source != SOURCE_NR) {
         task = task_state(prev);
         if (task) {
             charge_runtime(prev, task, cpu, true);

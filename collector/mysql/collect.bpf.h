@@ -11,6 +11,10 @@
 char LICENSE[] SEC("license") = "GPL";    // 各采集对象独立加载
 __u64 insert_failures;                    // 本模块创建记录失败次数
 
+// 命令探针和阶段探针用这对内核函数避免同核抢占打断记录。
+extern void bpf_preempt_disable(void) __ksym;
+extern void bpf_preempt_enable(void) __ksym;
+
 // 分类器按进程号筛选 MySQL，采集器按线程号关联请求。
 struct task_struct {
     int pid;     // Linux TID

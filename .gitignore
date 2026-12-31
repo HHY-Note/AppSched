@@ -4,6 +4,7 @@
 
 # 实验结果
 /results/
+/process/
 
 # 本地配置
 /config/*.local.yaml

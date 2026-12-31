@@ -32,9 +32,13 @@ static __always_inline void collect_request_end(__u32 tid)
     const struct request_key *key = bpf_map_lookup_elem(&context_map, &tid);    // 当前命令
     if (!key)
         return;
-    __u64 end_ns = bpf_ktime_get_ns();                                          // 命令结束时刻
-    struct request_stats *stats = bpf_map_lookup_elem(&request_map, key);       // 入口登记的记录
+    struct request_stats *stats = bpf_map_lookup_elem(&request_map, key);    // 入口登记的记录
+
+    // 取结束时间后立即解除关联，避免切换探针把后续等待计入本次请求。
+    bpf_preempt_disable();
+    __u64 end_ns = bpf_ktime_get_ns();    // 最后一段运行的终点
     bpf_map_delete_elem(&context_map, &tid);
     if (stats)
         stats->end_ns = end_ns;
+    bpf_preempt_enable();
 }

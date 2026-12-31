@@ -10,6 +10,12 @@ struct class_decision {
     __u64 budget;          // 单类独占时不设额外限制
 };
 
+// 发生竞争时，只有明确标记为吞吐型的当前线程可以跳过额外保护。
+static __always_inline __u64 batch_protection(const struct cpu_ctx *cpu)
+{
+    return cpu->running_source == TASK_THROUGHPUT ? 0 : policy.batch_min_run_ns;
+}
+
 // 比较两类虚拟时间。elapsed 只用于预估尚未结算的当前运行段。
 static __always_inline struct class_decision decide_class(const struct cpu_ctx *cpu, __u32 current,
                                                          __u64 elapsed, bool latency, bool batch)
@@ -26,14 +32,14 @@ static __always_inline struct class_decision decide_class(const struct cpu_ctx *
         vb += weighted_time(elapsed, policy.batch_weight);
 
     __u64 limit = vb + policy.class_max_debt_ns;    // 允许响应型领先到的位置
+    __u64 protect = batch_protection(cpu);          // 当前运行段适用的保护时间
     if (vl > limit) {
         d.winner = CLASS_BATCH;
         d.budget = ((vl - limit) * policy.batch_weight + 99) / 100;
-    } else if (current == CLASS_BATCH &&
-               cpu->batch_service_since_latency + elapsed < policy.batch_min_run_ns) {
+    } else if (current == CLASS_BATCH && cpu->batch_service_since_latency + elapsed < protect) {
         d.winner = CLASS_BATCH;
         d.protected_run = true;
-        d.budget = policy.batch_min_run_ns - cpu->batch_service_since_latency - elapsed;
+        d.budget = protect - cpu->batch_service_since_latency - elapsed;
     } else {
         d.winner = CLASS_LATENCY;
         d.budget = ((limit - vl + 1) * policy.latency_weight + 99) / 100;
@@ -55,7 +61,7 @@ static __always_inline __u64 head_vruntime(__u64 id)
 // 新线程入队时检查当前 CPU 是否需要让行。刚提交的插入可能尚未出现在 DSQ 中。
 static __always_inline void arbitrate_cpu(struct cpu_ctx *cpu, __u32 id, __u32 incoming, __u64 key)
 {
-    __u32 current = cpu->running_class;    // 持有目标运行队列锁时读取
+    __u32 current = running_class(cpu);    // 持有目标运行队列锁时读取
     if (current == CLASS_NR)
         return;
     __u64 elapsed = bpf_ktime_get_ns() - cpu->running_since;    // 仅用于抢占判断
@@ -77,8 +83,8 @@ static __always_inline void arbitrate_cpu(struct cpu_ctx *cpu, __u32 id, __u32 i
             __u64 actual = task->vruntime + weighted_time(elapsed, curr->scx.weight);               // 当前排序键
             __u64 margin = weighted_time(policy.batch_preempt_granularity_ns, curr->scx.weight);    // 让行阈值
             if (actual > batch_head + margin) {
-                // 同类让行也给当前线程保留最短运行机会。
-                __u64 delay = policy.batch_min_run_ns - min_ns(policy.batch_min_run_ns, elapsed);
+                __u64 protect = batch_protection(cpu);               // 同类让行按当前线程计算
+                __u64 delay = protect - min_ns(protect, elapsed);    // 尚未用完的保护时间
                 budget = min_ns(budget, delay);
             }
         }

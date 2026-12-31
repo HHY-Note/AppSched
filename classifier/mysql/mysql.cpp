@@ -38,6 +38,7 @@ mysql_config read_config(const YAML::Node &mysql) {
     if (!(input >> config.pid) || !config.pid)
         throw std::runtime_error("无法读取 MySQL 进程号 " + pid_file);
 
+    config.dedicated_connections = mysql["dedicated_connections"].as<bool>(false);
     const auto rules = mysql["rules"];    // 各业务和线程角色对应的调度类别
     constexpr const char *names[] = {     // 按业务类型和线程角色的规则编号排列
         "UNKNOWN", "OLTP", "OLAP", "ACCEPTOR", "CONNECTION", "REDO", "LOG", "FLUSH", "PURGE", "IO"
@@ -57,7 +58,7 @@ mysql_config read_config(const YAML::Node &mysql) {
     return config;
 }
 
-// 采集器先固定请求表。单独启动分类器时只维护 thread_map，命令返回探针仍需恢复类别。
+// 复用采集器的请求表。专用连接只做分类时，无需在每条命令返回时处理。
 void configure_bpf(mysql_bpf &bpf, mysql_config &config, const std::string &directory) {
     const auto path = directory + "-requests";    // 采集器拥有的固定路径
     const int fd = bpf_obj_get(path.c_str());     // 已就绪的请求表
@@ -71,6 +72,8 @@ void configure_bpf(mysql_bpf &bpf, mysql_config &config, const std::string &dire
             check(fd, "读取 request_map");
         for (auto *map : {bpf.maps.context_map, bpf.maps.request_map, bpf.maps.bss})
             check(bpf_map__set_autocreate(map, false), "关闭请求跟踪");
+        if (config.dedicated_connections)
+            check(bpf_program__set_autoload(bpf.progs.request_end, false), "关闭命令返回探针");
     }
     bpf.rodata->config = config;
 }
@@ -122,8 +125,9 @@ void attach_probes(mysql_bpf &bpf, const std::string &path) {
     links.accept_end       = attach_uprobe(programs.accept_end, exe, add_connection, true);
     links.accept_begin     = attach_uprobe(programs.accept_begin, exe, add_connection, false);
     links.connection_begin = attach_uprobe(programs.connection_begin, exe, prepare_connection, false);
-    links.request_end      = attach_uprobe(programs.request_end, exe, dispatch_command, true);
-    links.request_begin    = attach_uprobe(programs.request_begin, exe, dispatch_command, false);
+    if (bpf_program__autoload(programs.request_end))
+        links.request_end = attach_uprobe(programs.request_end, exe, dispatch_command, true);
+    links.request_begin = attach_uprobe(programs.request_begin, exe, dispatch_command, false);
 }
 
 // 休眠等待 mysqld 退出或分类器收到停止信号，不轮询请求表。

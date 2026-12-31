@@ -259,13 +259,13 @@ OPEN 的 `next_arrival` 使用从启动算起的绝对时间。第 n 项下标�
 
 ## 4. 分类器怎样把业务映射到线程
 
-先看一条报表连接。它刚接手连接时和在线连接一样属于响应型。读取命令、获得业务标签后，在报表 SQL 的处理期间设为吞吐型，命令返回后恢复连接默认类别。下一条 SQL 会重复这套流程。**一份 30 条命令的报表在目前代码中会经历 30 次独立识别。**
+报表连接刚建立时按响应型调度。首条带标签的报表 SQL 到达后，分类器把线程设为吞吐型。专用连接在命令返回时保留类别，下一次唤醒即可按吞吐型调度。一份报表的 30 条 SQL 都会核对标签，只有类别改变时才写线程表。
 
 ### 4.1 公共入口与 MySQL 加载器
 
 [classifier.cpp](../classifier/classifier.cpp) 的 `main` 读取 [classifier.yaml](../config/classifier.yaml) 的 `classifiers` 列表。程序路径相对于 `/proc/self/exe` 指向的可执行文件目录，模块配置相对于入口配置所在目录。`start_classifier` 通过 `fork` 建子进程，子进程恢复信号接收后 `execl` 运行 `mysql_classifier`。父进程用 `children` 保存子进程号，`sigwait` 等待停止和子进程退出通知，`waitpid` 回收已退出的进程。普通 SQL 的处理不经过父进程。
 
-[mysql_classifier.h](../classifier/mysql/mysql_classifier.h) 的 `mysql_type` 与 `mysql_business_type` 共享下标空间。`mysql_config` 里只有 `pid`、`track_requests`、`classes[10]`。`classes` 将业务或角色转换成调度类别，在加载时填入 BPF 只读区。当前没有规则 Hash 表或运行时规则刷新线程。
+[mysql_classifier.h](../classifier/mysql/mysql_classifier.h) 的 `mysql_type` 与 `mysql_business_type` 共享下标空间。`mysql_config` 里只有 `pid`、`track_requests`、`dedicated_connections`、`classes[10]`。`classes` 将业务或角色转换成调度类别，在加载时填入 BPF 只读区。当前没有规则 Hash 表或运行时规则刷新线程。
 
 | 下标 | 规则 | 当前配置 | 实际应用的时刻 |
 |---:|---|---|---|
@@ -273,7 +273,7 @@ OPEN 的 `next_arrival` 使用从启动算起的绝对时间。第 n 项下标�
 | 1 | OLTP | LATENCY | 识别到在线命令 |
 | 2 | OLAP | THROUGHPUT | 识别到报表命令 |
 | 3 | ACCEPTOR | LATENCY | 已有主监听线程 |
-| 4 | CONNECTION | LATENCY | 新连接工作线程、接手连接时、命令返回后 |
+| 4 | CONNECTION | LATENCY | 新建或接手连接、无标签命令、混用连接的命令返回 |
 | 5 | REDO | LATENCY | 日志写入、刷盘、写入通知、刷盘通知四种线程 |
 | 6 | LOG | DEFAULT | 其他日志工作，如检查点 |
 | 7 | FLUSH | DEFAULT | 数据页刷新 |
@@ -287,7 +287,7 @@ OPEN 的 `next_arrival` 使用从启动算起的绝对时间。第 n 项下标�
 | 1 | `read_config` | 读取 [mysql_classifier.yaml](../config/mysql_classifier.yaml) 中的 PID 文件和十项规则，将字符串转成整数。`mysqld_path` 是挂探针的二进制，PID 是要观察的实例 |
 | 2 | `signalfd、pidfd_open` | 分别等待停止信号和目标 mysqld 退出。它们不处理 SQL 数据 |
 | 3 | `mysql_bpf__open → configure_bpf` | 尝试打开 `D-requests`。存在时复用请求表并设 `track_requests=1`。不存在时禁止自动创建 `context_map、request_map` 和请求错误计数的 `.bss`。监听状态 `accepting` 仍在 `.data` 中 |
-| 4 | `mysql_bpf__load → attach_probes` | 先挂线程退出、改名和创建事件，再挂连接分配、接手连接、命令入口和返回。成对的探针先挂返回端，减少有开始无结束的机会 |
+| 4 | `mysql_bpf__load → attach_probes` | 先挂线程退出、改名和创建事件，再挂连接分配、接手连接、命令入口和按需启用的返回探针。专用连接未开启请求采集时不加载命令返回程序。成对的探针先挂返回端，减少有开始无结束的机会 |
 | 5 | `register_existing_threads` | 查询已有 MySQL 线程，补齐实时探针尚未登记的 TID |
 | 6 | `pin_maps` | 先按需发布 `request_errors、context_map`，最后发布 `thread_map` |
 | 7 | `wait_for_exit` | `poll` 等待进程退出或停止信号。随后解除探针、删除固定路径并释放描述符 |
@@ -320,7 +320,7 @@ WHERE THREAD_OS_ID > 0
 | 工作线程开始准备连接 | `connection_begin` | 当前 TID 设为 CONNECTION，覆盖线程缓存复用等路径。复用时可能没有新的 fork 事件 |
 | Linux 线程改名 | `rename_thread` | 取最多 16 字节的内核线程名，`background_type` 只对已知 InnoDB 名称更新分类，普通改名不覆盖当前业务 |
 | 进入命令分发 | `request_begin` | 检查 COM_QUERY，读三个属性，按业务设置类别，满足条件时建立请求记录 |
-| 命令分发返回 | `request_end` | 按 TID 结束存在的请求，恢复 CONNECTION。即使入口没有形成有效业务记录，返回探针仍会尝试恢复 |
+| 命令分发返回 | `request_end` | 采集开启时按 TID 结束请求。仅混用连接恢复 CONNECTION |
 | Linux 线程退出 | `thread_exit` | 收尾尚未结束的当前请求，删除 `thread_map[tid]`。此处结束时间代表线程退出，不代表业务成功 |
 
 `background_type` 处理运行期短名称。`ib_log_writer、ib_log_flush、ib_log_wr_notif、ib_log_fl_notif` 对应 REDO。其余 `ib_log_` 对应 LOG，`ib_pg_flush` 对应 FLUSH，`ib_srv_purge、ib_srv_wkr` 对应 PURGE，`ib_io_` 对应 IO。初始化查的是 Performance Schema 的长名称，改名事件读的是 Linux 的短名称。两条路径分别补足已有线程和运行时的新线程。
@@ -333,7 +333,7 @@ WHERE THREAD_OS_ID > 0
 
 - `mysql_query` 对应普通命令载荷。`sql、length` 描述文本，`parameters、parameter_count` 指向属性数组及元素数。当前只使用后两项做业务判断。
 - `mysql_param` 对应单个属性。`is_null、type、is_unsigned` 是属性标志，`value、length` 是值地址与长度，`name、name_length` 是名称地址与长度。保留部分未参与判断的字段，是为了让后续字段处于正确偏移。
-- `request_begin` 用 `PT_REGS_PARM3` 取得命令编号，普通查询 `COM_QUERY=3`。`PT_REGS_PARM2` 得到 `COM_DATA*`，它是用户进程地址。寄存器只给出了指针，还要通过 `bpf_probe_read_user` 复制指向的内容。
+- `request_begin` 暂时禁止抢占，调用 `classify_request` 读取标签并登记请求，返回 MySQL 前恢复抢占。`classify_request` 用 `PT_REGS_PARM3` 取得命令编号，普通查询 `COM_QUERY=3`。`PT_REGS_PARM2` 得到 `COM_DATA*`，它是用户进程地址。寄存器只给出了指针，还要通过 `bpf_probe_read_user` 复制指向的内容。
 - `read_tags` 最多处理三个属性。若总数超过三个，直接返回。循环按名称长度分组，再调用 `read_integer` 检查实际名称、非空、类型和字节数。`MYSQL_TYPE_LONG=3` 表示 4 字节，`MYSQL_TYPE_LONGLONG=8` 表示 8 字节。字段可换序。当前未按 `is_unsigned` 额外过滤。
 - 只分类时找到 `business_type` 即可。开启跟踪后，还要获得非零的 `work_id、request_id` 才建表。有合法业务类别却缺少编号时仍可分类，无法逐请求采集。属性缺失或业务类型未知时，入口不做该次业务覆盖。
 
@@ -353,13 +353,16 @@ WHERE THREAD_OS_ID > 0
     如果创建当前关联失败，回收刚创建的请求，记录写表错误
 
 返回 collect_request_end
-    从 context_map[tid] 找 K，保存结束时间，取得 request_map[K] 的值
+    从 context_map[tid] 找 K，取得 request_map[K] 的值
+    暂时禁止抢占，读取结束时间
     删除 context_map[tid]
-    把结束时间写入 request_map[K].end_ns
-    返回分类代码，恢复连接的默认类别
+    把结束时间写入 request_map[K].end_ns，恢复抢占
+
+返回 request_end
+    专用连接保留业务类别，混用连接恢复默认类别
 ```
 
-先建请求再公布关联，可以保证 CPU 模块首次看到关联时已经有起点。先撤销关联再标记完成，可以防止下一条命令继续写上一条的统计。命令返回后线程仍然存活，`thread_map` 保留。
+先建请求再公布关联，可以保证 CPU 模块首次看到关联时已经有起点。结束时从读取时间到撤销关联、标记完成期间保持禁止抢占，避免调度探针在结束时间之后又给这条请求记一次运行起点。命令返回后线程仍然存活，`thread_map` 保留。
 
 <a id="client"></a>
 
@@ -538,7 +541,7 @@ WHERE THREAD_OS_ID > 0
 
 [userspace.h](../collector/mysql/userspace/userspace.h) 的 `stage_id` 定义七个下标，`stages` 中保存 `span stage[STAGE_COUNT]`。每条命令只有一个 `userspace_map[K]`，其中不同阶段分别计时。
 
-[userspace.cpp](../collector/mysql/userspace/userspace.cpp) 的 `collect_stages` 选择配置开启的符号。每对入口、返回都带相同的阶段编号 cookie。[userspace.bpf.c](../collector/mysql/userspace/userspace.bpf.c) 用一对 `stage_enter、stage_leave` 调用 `bpf_get_attach_cookie` 取编号，进而定位数组元素。首次命中建表，后续只更新相应位置。
+[userspace.cpp](../collector/mysql/userspace/userspace.cpp) 的 `collect_stages` 选择配置开启的符号。每对入口、返回都带相同的阶段编号 cookie。[userspace.bpf.c](../collector/mysql/userspace/userspace.bpf.c) 用 `bpf_get_attach_cookie` 取编号，进而定位数组元素。`stage_enter` 在禁止抢占的短区间内调用 `record_stage`，保护首次建表时暂存在栈上的阶段记录。后续命中只更新对应阶段，`stage_leave` 在函数返回时结算耗时。
 
 | 配置对应字段 | 实际函数 | 主要用途 |
 |---|---|---|
@@ -667,7 +670,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | `latency.max_debt_us` | `class_max_debt_ns` | 1,000，允许响应型类别虚拟时间领先的幅度 |
 | `batch.min_epoch_us、max_epoch_us` | `batch_min_epoch_ns、batch_max_epoch_ns` | 1,000 至 8,000，连续计算线程初始和目标上限 |
 | `batch.round_us` | `batch_round_ns` | 16,000，新一轮按同类人数分配时的参考量 |
-| `batch.min_run_us` | `batch_min_run_ns` | 500，BATCH 已经运行时的短时保护 |
+| `batch.min_run_us` | `batch_min_run_ns` | 普通和未登记线程默认保护 500 微秒，吞吐型不额外保护 |
 | `batch.preempt_granularity_us` | `batch_preempt_granularity_ns` | 500，同类让行的比较余量 |
 | `balance.scan、cooldown_us` | `scan、cooldown_ns` | 最多尝试 8 个其他 CPU，迁移冷却 500 微秒。4 个可能 CPU 时最多扫描 3 个 |
 | `same_llc_us、same_node_us、remote_node_us` | `same_llc_ns、same_node_ns、remote_node_ns` | 同末级缓存、同节点跨缓存、跨节点的估计迁移成本分别为 250、500、1,000 微秒 |
@@ -703,7 +706,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 **每颗 CPU 一份 `cpu_ctx`**。`cpu_ctxs` 为普通 BPF ARRAY，以 CPU 编号索引。`cpu_state(id)` 既可取当前 CPU，也可估算其他 CPU 负载。
 
-- `llc、node、capacity` 保存硬件拓扑和相对算力。`running_class、running_since` 表示正在执行哪类以及本段开始时刻。`CLASS_NR` 用于表示没有当前类别。
+- `llc、node、capacity` 保存硬件拓扑和相对算力。`running_source、running_since` 保存本段运行的线程来源和开始时刻。空闲时来源为 `SOURCE_NR`，`running_class()` 将其映射为 `CLASS_NR`，其余来源映射到 LATENCY 或 BATCH。
 - `entity[2]` 中每项是 `cpu_class_ctx`。其 `vruntime` 是**整个类别**获得过的加权运行时间，`task_vtime` 是**类别内部线程**用于对齐的排序基准。
 - `batch_service_since_latency` 保存从上一次响应型记账后 BATCH 实际获得的时间。`cursor` 保存下次跨核扫描的相对起点。
 
@@ -727,13 +730,13 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | `sched_runnable` | 没有现成起点或收到唤醒标志时记录 `ready_at`，新一轮唤醒将 `burst_used` 清零 |
 | `sched_enqueue` | 重新读取目标 TID 的来源，决定类内排序、时间片和入队位置，必要时触发让行 |
 | `sched_dispatch` | 有需要时先给仍可运行的原线程记账，再选类别、尝试续跑或移动队首到本地 DSQ |
-| `sched_running` | 确认实际 CPU 和线程来源，统计迁移、运行次数和已等时长，调整类内排序，设置 `exec_start、running_since` 并限制时间片 |
+| `sched_running` | 确认实际 CPU 和线程来源，统计迁移、运行次数和已等时长，调整类内排序，设置 `exec_start、running_source、running_since` 并限制时间片 |
 | `sched_tick` | 若当前来源变化，结算旧段，再切换到新类别，更新本段起点，若仍有时间片则重新限制。跨类变化计数只在这里记录 |
-| `sched_stopping` | 结算剩余运行时间，按本线程和队首较小的排序值推进基准，清除当前运行类别。若线程仍可运行，重新开始计等待 |
+| `sched_stopping` | 结算剩余运行时间，按本线程和队首较小的排序值推进基准，清除当前运行来源。若线程仍可运行，重新开始计等待 |
 | `sched_quiescent` | 仅对真实睡眠处理。清除就绪起点，BATCH 重置连续额度，响应型保存 `sleep_lag` |
 | `sched_exit` | 将内核的原因和信息放进 `exit_reason[96]、exit_message[256]`，供加载器报告 |
 
-**类别变更的时间差**　分类探针改 `thread_map` 时不会直接改当前 CPU 队列，也没有在 `set_class` 内请求抢占。若连接线程以响应型上 CPU，读到 OLAP 标签后，调度器可能到 tick、再次入队或再次运行时才观察到变化。短 SQL 甚至可能在两次检查之间完成并恢复原类别。`request.jsonl` 中的 `task_class` 表明分类器设置了什么，不能单独证明整段运行都按此类计费。
+**类别变更的时间差**　分类探针改 `thread_map` 时不会直接改当前 CPU 队列，也没有在 `set_class` 内请求抢占。若连接线程以响应型上 CPU，读到 OLAP 标签后，调度器可能到 tick、再次入队或再次运行时才观察到变化。混用连接的短 SQL 可能在两次检查之间完成并恢复原类别。专用连接的后续唤醒可以直接使用已识别的类别。`request.jsonl` 中的 `task_class` 表明分类器设置了什么，不能单独证明整段运行都按此类计费。
 
 ### 9.5 选 CPU 与入队
 
@@ -765,7 +768,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 `charge_runtime` 读取本线程的内核累计执行时间，减去 `exec_start`，随即把起点推进到新值。这样 dispatch 先记了一次，稍后 stopping 只补记尚未结算的时间。增量同时更新类内排序、类别虚拟时间和来源运行统计。响应型增加 `burst_used` 并将本 CPU 的 `batch_service_since_latency` 清零。BATCH 增加已服务时长，有剩余额度时再调用 `charge_batch`。
 
-`activate_class` 防止某类休眠很久后持有过多历史优势。某类重新加入本核且本类既没在运行也没有排队者时，它的类别虚拟时间最多落后另一类两个本类基础片折算的量。`rebase_vruntime` 再解决线程自己的位置问题。
+`activate_class` 在某类重新加入本核、且本类既没有在运行也没有排队的线程时，限制它从空闲期带回的虚拟时间优势。上限为两个本类基础时间片折算的虚拟时间。BATCH 还要与 `class_max_debt_ns` 取较小值，避免刚唤醒就因空闲期的时间差得到整段补偿。`rebase_vruntime` 另行处理线程在同类队列里的位置。
 
 1. 线程第一次加入，或从一个内部类别转到另一个，直接对齐目标队列基准，重置 burst 和 BATCH 额度。DEFAULT 与 THROUGHPUT 都属于 BATCH，互换时没有这次跨类重置。
 2. 迁移时保留相对于原队列基准的差值。响应型睡眠时保留睡前相对位置。落后时最多补偿一个基础片折算的虚拟时间，领先时也有对应上限。
@@ -780,23 +783,23 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 ```text
 若 L > T
     让 BATCH 追赶，预算为 ceil((L - T) × batch_weight / 100)
-否则，若当前正在跑 BATCH 且上次响应型记账后它得到的服务不足最小保护值
+否则，若当前运行普通或未登记线程，且上次响应型运行后 BATCH 累计用时小于 min_run
     继续给 BATCH 补足剩余保护时间
 其余情况
     选择响应型，预算为 ceil((T - L + 1 纳秒) × latency_weight / 100)
 ```
 
-用默认参数举三个独立例子。下表中的 L、B 已含当前运行段的估算值。
+以下三种情况使用同一份配置，L、B 已含当前运行段的估算值。`batch_protection()` 对正在运行的吞吐型线程返回 0，对普通和未登记线程返回配置的保护值。
 
 | L | B | 当前情况 | 结果 |
 |---:|---:|---|---|
-| 3.5 ms | 3 ms | 两类等待，当前无保护 | 阈值 4 ms，响应型还有约 1 ms 实际预算 |
+| 3.5 ms | 3 ms | 响应型就绪，当前运行报表 | 阈值 4 ms，响应型还有约 1 ms 实际预算 |
 | 4.4 ms | 3 ms | 两类等待 | 响应型超出阈值 0.4 ms，BATCH 获得 0.4 ms 的追赶预算 |
-| 3.5 ms | 3 ms | BATCH 正在运行，自上次响应型后只服务了 0.2 ms | 先让 BATCH 再运行约 0.3 ms 以满足 0.5 ms 保护 |
+| 3.5 ms | 3 ms | 响应型就绪，当前运行普通线程，BATCH 累计已运行 0.2 ms | 先让 BATCH 再运行约 0.3 ms 以满足 0.5 ms 保护 |
 
 这说明为什么响应型通常能先运行，也说明何时会等。保护针对当前 CPU 上 BATCH 类的服务历史，不为每一条分析 SQL 承诺固定执行时长。以上都是某次判断的预算。任务主动睡眠、同类竞争、时间片剩余和后续到达都会改变实际运行长度。
 
-**新线程入队时**，`arbitrate_cpu` 把当前运行线程、刚入队线程和已有等待线程都算入候选。当前类别若应让行，预算置 0，调用 `scx_bpf_kick_cpu(...,SCX_KICK_PREEMPT)` 请求重新调度。若仍可继续但剩余时间片过长，就缩短 `p->scx.slice`。BATCH 同类竞争还会比较当前线程的估算虚拟时间与同类队首，超过让行粒度时先保留必要的最小运行机会。
+**新线程入队时**，`arbitrate_cpu` 把当前运行线程、刚入队线程和已有等待线程都算入候选。当前类别若应让行，预算置 0，调用 `scx_bpf_kick_cpu(...,SCX_KICK_PREEMPT)` 请求重新调度。若仍可继续但剩余时间片过长，就缩短 `p->scx.slice`。BATCH 同类竞争还会比较当前线程的估算虚拟时间与同类队首，差距超过让行粒度时，按当前线程本段已运行时长计算剩余保护。报表可立即让行，普通和未登记线程保留差额。
 
 **线程真正开始执行时**，`start_slice` 按当时还有哪些对手重新比较。当前类别胜出就取线程额度和类别预算的较小值。若重新比较时别类胜出，代码用基础片再限制当前已派发线程。它不会在这里强行把正在启动的线程换掉。已有非零的更短时间片会保留。
 
@@ -823,7 +826,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 5. 不能续跑就调用 `scx_bpf_dsq_move_to_local`，先尝试胜出类别，取不到再尝试另一类。队首可能刚被其他 CPU 取走。候选类别胜出和具体线程最终获得 CPU 是两个步骤。
 6. 本地没取到、没有可续跑的旧线程且允许扫描时，`steal_task` 估计其他 CPU 的排队量，扣掉一份基础片和迁移成本，选有正收益的来源。按偏好先尝试一类，再尝试另一类，实际移动仍受内核约束。最后更新扫描游标。
 
-**四个时间参数不可混用。** 1 毫秒基础片限制单次分配，2 毫秒 burst 限制有竞争时的直接续跑，1 毫秒 max_debt 是类别之间允许的虚拟时间差，500 微秒 min_run 用于特定 BATCH 保护。在队列重新选择、直派或无竞争等路径下，不能把 burst 解读成每个线程永远不能连续运行超过 2 毫秒。运行中的额度会变化，两类的配置权重在这一版中保持不变。
+**四个时间参数不可混用。** 1 毫秒基础片限制单次分配，2 毫秒 burst 限制有竞争时的直接续跑，1 毫秒 max_debt 是类别之间允许的虚拟时间差，min_run 控制普通及未登记线程的额外保护，默认 500 微秒。在队列重新选择、直派或无竞争等路径下，不能把 burst 解读成每个线程永远不能连续运行超过 2 毫秒。运行中的额度会变化，两类的配置权重在这一版中保持不变。
 
 <a id="trace"></a>
 
@@ -836,14 +839,14 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | 时刻 | 客户端 | 服务端及其映射 |
 |---|---|---|
 | 主线程提交 | `client_work_map[48169]` 记录提交时间和任务类型 3 | 还没有 SQL 请求 |
-| 工作线程领取 | `work_begin` 记录开始时刻 | 持久连接通常已存在，工作线程按 CONNECTION 分类 |
+| 工作线程领取 | `work_begin` 记录开始时刻 | 持久连接通常已存在，专用连接可能已保留业务类别 |
 | 开启事务 | `client_request_map[(48169,1)]` 开始，收到结果后结束 | 建 `K1=(7421,1,48169)`。返回后解除当前关联，K1 待导出 |
 | 锁定订单 | 新建 `(48169,2)` | `context_map[7421]=K2`。若发生锁等待，`lock_map[K2]` 记录函数耗时，CPU 模块可同时观察睡眠和再排队 |
 | 更新订单 | 新建 `(48169,3)` | 更新只关联 K3，K1、K2 可继续留在总表中。若无切换，导出时补 CPU 行 |
 | 提交 | 新建 `(48169,4)` | K4 可能命中 commit、redo、event_wait 等函数。专用 Redo 线程有自己的 TID，不继承 K4 |
-| 工作结束 | 客户端记录请求数 4 和 SUCCESS 或 FAILED | `context_map[7421]` 已移除，连接类别恢复，已完成请求等批量导出 |
+| 工作结束 | 客户端记录请求数 4 和 SUCCESS 或 FAILED | `context_map[7421]` 已移除，专用连接保留在线类别，已完成请求等批量导出 |
 
-同一时刻若还有第 48167 份报表，客户端相应记录由另一连接独立处理。其每条报表 SQL 进入命令分发才被识别为 OLAP。调度器看到的是此刻可运行的线程，既不检查订单号，也不知道这是第几天的报表。
+同一时刻若还有第 48167 份报表，客户端相应记录由另一连接独立处理。首条报表 SQL 进入命令分发时被识别为 OLAP，后续命令唤醒时已保留这个类别。调度器看到的是此刻可运行的线程，既不检查订单号，也不知道这是第几天的报表。
 
 ### 10.2 文件之间按什么键关联
 
@@ -991,7 +994,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | 文件 | 结构、表或函数所在行 |
 |---|---|
 | [classifier/classifier.cpp](../classifier/classifier.cpp) | [`start_classifier` 15](../classifier/classifier.cpp#L15) · [`main` 29](../classifier/classifier.cpp#L29) |
-| [classifier/mysql/mysql.bpf.c](../classifier/mysql/mysql.bpf.c) | [`accepting` 6](../classifier/mysql/mysql.bpf.c#L6) · [`current_mysql_tid` 9](../classifier/mysql/mysql.bpf.c#L9) · [`set_class` 16](../classifier/mysql/mysql.bpf.c#L16) · [`accept_begin` 29](../classifier/mysql/mysql.bpf.c#L29) · [`accept_end` 38](../classifier/mysql/mysql.bpf.c#L38) · [`new_thread` 47](../classifier/mysql/mysql.bpf.c#L47) · [`rename_thread` 59](../classifier/mysql/mysql.bpf.c#L59) · [`connection_begin` 74](../classifier/mysql/mysql.bpf.c#L74) · [`request_begin` 84](../classifier/mysql/mysql.bpf.c#L84) · [`request_end` 112](../classifier/mysql/mysql.bpf.c#L112) · [`thread_exit` 125](../classifier/mysql/mysql.bpf.c#L125) |
+| [classifier/mysql/mysql.bpf.c](../classifier/mysql/mysql.bpf.c) | [`accepting` 6](../classifier/mysql/mysql.bpf.c#L6) · [`current_mysql_tid` 9](../classifier/mysql/mysql.bpf.c#L9) · [`set_class` 16](../classifier/mysql/mysql.bpf.c#L16) · [`accept_begin` 29](../classifier/mysql/mysql.bpf.c#L29) · [`accept_end` 38](../classifier/mysql/mysql.bpf.c#L38) · [`new_thread` 47](../classifier/mysql/mysql.bpf.c#L47) · [`rename_thread` 59](../classifier/mysql/mysql.bpf.c#L59) · [`connection_begin` 74](../classifier/mysql/mysql.bpf.c#L74) · [`classify_request` 83](../classifier/mysql/mysql.bpf.c#L83) · [`request_begin` 115](../classifier/mysql/mysql.bpf.c#L115) · [`request_end` 125](../classifier/mysql/mysql.bpf.c#L125) · [`thread_exit` 139](../classifier/mysql/mysql.bpf.c#L139) |
 | [classifier/mysql/mysql.bpf.h](../classifier/mysql/mysql.bpf.h) | [`mysql_param` 6](../classifier/mysql/mysql.bpf.h#L6) · [`mysql_query` 17](../classifier/mysql/mysql.bpf.h#L17) · [`read_integer` 32](../classifier/mysql/mysql.bpf.h#L32) · [`read_tags` 47](../classifier/mysql/mysql.bpf.h#L47) · [`background_type` 76](../classifier/mysql/mysql.bpf.h#L76) |
 | [classifier/mysql/mysql.cpp](../classifier/mysql/mysql.cpp) | [`check` 28](../classifier/mysql/mysql.cpp#L28) · [`read_config` 34](../classifier/mysql/mysql.cpp#L34) · [`configure_bpf` 61](../classifier/mysql/mysql.cpp#L61) · [`pin_maps` 79](../classifier/mysql/mysql.cpp#L79) · [`checked_link` 97](../classifier/mysql/mysql.cpp#L97) · [`attach_uprobe` 104](../classifier/mysql/mysql.cpp#L104) · [`attach_probes` 113](../classifier/mysql/mysql.cpp#L113) · [`wait_for_exit` 130](../classifier/mysql/mysql.cpp#L130) · [`main` 138](../classifier/mysql/mysql.cpp#L138) |
 | [classifier/mysql/mysql_classifier.h](../classifier/mysql/mysql_classifier.h) | [`mysql_type` 7](../classifier/mysql/mysql_classifier.h#L7) · [`mysql_config` 20](../classifier/mysql/mysql_classifier.h#L20) · [`register_existing_threads` 30](../classifier/mysql/mysql_classifier.h#L30) |
@@ -1006,7 +1009,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | [collector/mysql/block/block.cpp](../collector/mysql/block/block.cpp) | [`write_device` 9](../collector/mysql/block/block.cpp#L9) · [`collect_io` 20](../collector/mysql/block/block.cpp#L20) |
 | [collector/mysql/block/block.h](../collector/mysql/block/block.h) | [`io_stats` 6](../collector/mysql/block/block.h#L6) · [`device_io` 21](../collector/mysql/block/block.h#L21) |
 | [collector/mysql/block/io.bpf.c](../collector/mysql/block/io.bpf.c) | [`inode` 6](../collector/mysql/block/io.bpf.c#L6) · [`file` 10](../collector/mysql/block/io.bpf.c#L10) · [`io_map` 15](../collector/mysql/block/io.bpf.c#L15) · [`io_begin` 18](../collector/mysql/block/io.bpf.c#L18) · [`operation` 36](../collector/mysql/block/io.bpf.c#L36) · [`io_end` 39](../collector/mysql/block/io.bpf.c#L39) · [`read_enter` 73](../collector/mysql/block/io.bpf.c#L73) · [`read_leave` 80](../collector/mysql/block/io.bpf.c#L80) · [`write_enter` 87](../collector/mysql/block/io.bpf.c#L87) · [`write_leave` 94](../collector/mysql/block/io.bpf.c#L94) · [`sync_enter` 101](../collector/mysql/block/io.bpf.c#L101) · [`sync_leave` 108](../collector/mysql/block/io.bpf.c#L108) |
-| [collector/mysql/collect.bpf.h](../collector/mysql/collect.bpf.h) | [`task_struct` 15](../collector/mysql/collect.bpf.h#L15) · [`current_request` 21](../collector/mysql/collect.bpf.h#L21) · [`REQUEST_TABLE` 28](../collector/mysql/collect.bpf.h#L28) |
+| [collector/mysql/collect.bpf.h](../collector/mysql/collect.bpf.h) | [`task_struct` 19](../collector/mysql/collect.bpf.h#L19) · [`current_request` 25](../collector/mysql/collect.bpf.h#L25) · [`REQUEST_TABLE` 32](../collector/mysql/collect.bpf.h#L32) |
 | [collector/mysql/cpu/cpu.bpf.c](../collector/mysql/cpu/cpu.bpf.c) | [`cpu_map` 10](../collector/mysql/cpu/cpu.bpf.c#L10) · [`wake_map` 18](../collector/mysql/cpu/cpu.bpf.c#L18) · [`wakeups` 24](../collector/mysql/cpu/cpu.bpf.c#L24) · [`command_enter` 28](../collector/mysql/cpu/cpu.bpf.c#L28) · [`command_leave` 42](../collector/mysql/cpu/cpu.bpf.c#L42) · [`cpu_exit` 59](../collector/mysql/cpu/cpu.bpf.c#L59) · [`on_out` 67](../collector/mysql/cpu/cpu.bpf.c#L67) · [`cpu_switch` 92](../collector/mysql/cpu/cpu.bpf.c#L92) · [`cpu_wakeup` 116](../collector/mysql/cpu/cpu.bpf.c#L116) |
 | [collector/mysql/cpu/cpu.cpp](../collector/mysql/cpu/cpu.cpp) | [`write_wakeup` 10](../collector/mysql/cpu/cpu.cpp#L10) · [`write_cpu` 20](../collector/mysql/cpu/cpu.cpp#L20) · [`collect_cpu` 41](../collector/mysql/cpu/cpu.cpp#L41) |
 | [collector/mysql/cpu/cpu.h](../collector/mysql/cpu/cpu.h) | [`execution_state` 6](../collector/mysql/cpu/cpu.h#L6) · [`cpu_stats` 14](../collector/mysql/cpu/cpu.h#L14) · [`account` 34](../collector/mysql/cpu/cpu.h#L34) · [`switch_out` 58](../collector/mysql/cpu/cpu.h#L58) · [`wake_up` 71](../collector/mysql/cpu/cpu.h#L71) · [`switch_in` 81](../collector/mysql/cpu/cpu.h#L81) · [`command_wakeup` 91](../collector/mysql/cpu/cpu.h#L91) |
@@ -1022,7 +1025,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | [collector/mysql/request/request.h](../collector/mysql/request/request.h) | [`request_stats` 6](../collector/mysql/request/request.h#L6) |
 | [collector/mysql/scheduler/scheduler.cpp](../collector/mysql/scheduler/scheduler.cpp) | [`write_stats` 7](../collector/mysql/scheduler/scheduler.cpp#L7) · [`collect_scheduler` 33](../collector/mysql/scheduler/scheduler.cpp#L33) |
 | [collector/mysql/span.h](../collector/mysql/span.h) | [`span` 6](../collector/mysql/span.h#L6) · [`enter_span` 15](../collector/mysql/span.h#L15) · [`leave_span` 22](../collector/mysql/span.h#L22) |
-| [collector/mysql/userspace/userspace.bpf.c](../collector/mysql/userspace/userspace.bpf.c) | [`userspace_map` 5](../collector/mysql/userspace/userspace.bpf.c#L5) · [`stage_enter` 9](../collector/mysql/userspace/userspace.bpf.c#L9) · [`stage_leave` 31](../collector/mysql/userspace/userspace.bpf.c#L31) |
+| [collector/mysql/userspace/userspace.bpf.c](../collector/mysql/userspace/userspace.bpf.c) | [`userspace_map` 5](../collector/mysql/userspace/userspace.bpf.c#L5) · [`record_stage` 8](../collector/mysql/userspace/userspace.bpf.c#L8) · [`stage_enter` 29](../collector/mysql/userspace/userspace.bpf.c#L29) · [`stage_leave` 39](../collector/mysql/userspace/userspace.bpf.c#L39) |
 | [collector/mysql/userspace/userspace.cpp](../collector/mysql/userspace/userspace.cpp) | [`collect_stages` 8](../collector/mysql/userspace/userspace.cpp#L8) |
 | [collector/mysql/userspace/userspace.h](../collector/mysql/userspace/userspace.h) | [`stage_id` 6](../collector/mysql/userspace/userspace.h#L6) · [`stages` 9](../collector/mysql/userspace/userspace.h#L9) |
 | [collector/mysql_workload/request.bpf.c](../collector/mysql_workload/request.bpf.c) | [`client_request_map` 17](../collector/mysql_workload/request.bpf.c#L17) · [`request_begin` 21](../collector/mysql_workload/request.bpf.c#L21) · [`request_end` 32](../collector/mysql_workload/request.bpf.c#L32) |

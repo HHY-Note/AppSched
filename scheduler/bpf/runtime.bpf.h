@@ -21,12 +21,14 @@ static __always_inline __u64 base_slice(__u32 cls)
     return cls == CLASS_LATENCY ? policy.latency_slice_ns : policy.batch_min_epoch_ns;
 }
 
-// 重新参与竞争的类别最多保留两个基础时间片的优势。
+// 限制类别重新入队时的补偿，避免 BATCH 仅因休眠就让响应型超出领先上限。
 static __always_inline void activate_class(struct cpu_ctx *cpu, __u32 cls)
 {
     struct cpu_class_ctx *entity = &cpu->entity[cls];                        // 即将参与竞争的类别
     __u64 other = cpu->entity[cls ^ 1].vruntime;                             // 另一类别的累计虚拟时间
     __u64 credit = weighted_time(2 * base_slice(cls), class_weight(cls));    // 类别唤醒补偿上限
+    if (cls == CLASS_BATCH)
+        credit = min_ns(credit, policy.class_max_debt_ns);
     if (other > credit && entity->vruntime < other - credit)
         entity->vruntime = other - credit;
 }
@@ -47,7 +49,7 @@ static __always_inline void rebase_vruntime(struct task_struct *p, struct task_c
     bool changed = sched_class(task->source) != cls;    // 两个 BATCH 来源之间切换不改变排序
     // 只有新加入本核竞争时才限制唤醒补偿。最后一个线程出队运行时仍在参与竞争。
     if ((task->sleeping || changed || task->vtime_cpu != cpu) &&
-        dst->running_class != cls && !queued(cpu, cls))
+        running_class(dst) != cls && !queued(cpu, cls))
         activate_class(dst, cls);
     if (task->vtime_cpu < 0 || changed) {
         task->vruntime = base;

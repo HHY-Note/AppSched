@@ -20,6 +20,7 @@ enum mysql_type {
 struct mysql_config {
     __u32 pid;                          // 目标 mysqld 进程号
     __u32 track_requests;               // 采集器是否已共享请求表
+    __u32 dedicated_connections;        // 同一连接是否固定执行一类业务
     __u32 classes[MYSQL_TYPE_COUNT];    // 按业务类型或线程角色查找调度类别
 };
 

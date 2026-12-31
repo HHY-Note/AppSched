@@ -6,8 +6,9 @@
 // 以基础时间片估计排队工作量，按 CPU 相对算力归一化。
 static __always_inline __u64 cpu_load(const struct cpu_ctx *cpu, __u32 id)
 {
-    __u64 latency = queued(id, CLASS_LATENCY) + (cpu->running_class == CLASS_LATENCY);    // 响应型数
-    __u64 batch = queued(id, CLASS_BATCH) + (cpu->running_class == CLASS_BATCH);          // BATCH 数
+    __u32 current = running_class(cpu);                                        // 正在运行的类别
+    __u64 latency = queued(id, CLASS_LATENCY) + (current == CLASS_LATENCY);    // 响应型数
+    __u64 batch = queued(id, CLASS_BATCH) + (current == CLASS_BATCH);          // BATCH 数
     return (latency * policy.latency_slice_ns + batch * policy.batch_min_epoch_ns) * 1024 / cpu->capacity;
 }
 
@@ -112,6 +113,9 @@ void BPF_PROG(sched_enqueue, struct task_struct *p, __u64 flags)
             ++row->enqueues;
     }
     arbitrate_cpu(cpu, id, cls, task->vruntime);
+    // 本核唤醒时内核会检查是否需要重新调度，保留上面的抢占决定，省去额外的空闲通知。
+    if ((flags & SCX_ENQ_WAKEUP) && id == bpf_get_smp_processor_id())
+        return;
     if (!(flags & SCX_ENQ_CPU_SELECTED) && !scx_bpf_task_running(p))
         scx_bpf_kick_cpu(id, SCX_KICK_IDLE);
 }

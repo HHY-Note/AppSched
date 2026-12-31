@@ -80,34 +80,47 @@ int connection_begin(struct pt_regs *ctx)
 }
 
 // 每条命令只解析一次查询属性。有效业务标签决定类别，两个编号供采集使用。
-SEC("uprobe")
-int request_begin(struct pt_regs *ctx)
+static __always_inline void classify_request(struct pt_regs *ctx)
 {
     __u32 tid = current_mysql_tid();                            // 执行命令的线程
     __u32 command = PT_REGS_PARM3(ctx);                         // MySQL 命令编号
     const void *com_data = (const void *)PT_REGS_PARM2(ctx);    // COM_DATA 的用户态地址
-    if (!tid || command != COM_QUERY)
-        return 0;
+    if (!tid)
+        return;
 
     __u32 collect = config.track_requests;                // 加载时确定的采集开关
     __u64 begin_ns = collect ? bpf_ktime_get_ns() : 0;    // 命令入口时间
     struct request_context request = {};                  // 本条 SQL 的业务标签
-    read_tags(com_data, &request, collect);
+    if (command == COM_QUERY)
+        read_tags(com_data, &request, collect);
 
     __u32 task_class;    // 固定规则下标，便于内核校验数组访问范围
     if (request.business_type == MYSQL_OLTP)
         task_class = set_class(tid, MYSQL_OLTP);
     else if (request.business_type == MYSQL_OLAP)
         task_class = set_class(tid, MYSQL_OLAP);
-    else
-        return 0;
+    else {
+        // 未标注业务的命令不沿用上一条 SQL 的类别。
+        if (config.dedicated_connections)
+            set_class(tid, MYSQL_CONNECTION);
+        return;
+    }
 
     if (collect && request.work_id && request.request_id)
         collect_request_begin(tid, &request, task_class, begin_ns);
+}
+
+// 保护请求标签和 TID，避免同核另一条连接重入探针时覆盖临时数据。
+SEC("uprobe")
+int request_begin(struct pt_regs *ctx)
+{
+    bpf_preempt_disable();
+    classify_request(ctx);
+    bpf_preempt_enable();
     return 0;
 }
 
-// 在等待下一条命令前恢复连接类别。请求表仍保留本条命令执行时的类别。
+// 请求逐条结束。专用连接保留业务类别，下一次唤醒即可按该类别调度。
 SEC("uretprobe")
 int request_end(struct pt_regs *ctx)
 {
@@ -115,7 +128,8 @@ int request_end(struct pt_regs *ctx)
     if (tid) {
         if (config.track_requests)
             collect_request_end(tid);
-        set_class(tid, MYSQL_CONNECTION);
+        if (!config.dedicated_connections)
+            set_class(tid, MYSQL_CONNECTION);
     }
     return 0;
 }

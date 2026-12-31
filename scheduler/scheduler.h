@@ -13,7 +13,7 @@ enum sched_class_id {
 // 分类器没有登记的线程单独统计，避免计入应用的普通线程。
 enum sched_source {
     SOURCE_OTHER = TASK_THROUGHPUT + 1,    // 未登记线程
-    SOURCE_NR,                             // 包含三类已登记线程
+    SOURCE_NR,                             // 来源数量，兼作 CPU 空闲标记
 };
 
 // 启动时写入 BPF 只读区，时间统一为纳秒。
@@ -26,7 +26,7 @@ struct sched_policy {
     __u64 batch_min_epoch_ns;              // BATCH 首次运行额度
     __u64 batch_max_epoch_ns;              // BATCH 连续运行上限
     __u64 batch_round_ns;                  // BATCH 一轮的参考时间
-    __u64 batch_min_run_ns;                // BATCH 类别的最短运行保护
+    __u64 batch_min_run_ns;                // 普通和未登记线程的最短运行保护
     __u64 batch_preempt_granularity_ns;    // BATCH 同类让行粒度
     __u64 cooldown_ns;                     // 迁移冷却时间
     __u64 same_llc_ns;                     // 共享末级缓存的迁移代价
@@ -46,7 +46,7 @@ struct cpu_ctx {
     __u32 llc;                                // 末级缓存编号
     __u32 node;                               // NUMA 节点编号
     __u32 capacity;                           // CPU 相对算力
-    __u32 running_class;                      // 当前执行的调度类别
+    __u32 running_source;                     // 当前运行段的线程类别，空闲时为 SOURCE_NR
     struct cpu_class_ctx entity[CLASS_NR];    // 两个类别各自的时间记录
     __u64 running_since;                      // 当前运行段开始时刻
     __u64 batch_service_since_latency;        // 上次响应型运行后 BATCH 获得的时间

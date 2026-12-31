@@ -90,7 +90,7 @@ void init_cpus(int fd, __u32 count) {
     for (__u32 id = 0; id < count; ++id) {
         auto &cpu = cpus[id];                                                                   // 当前 CPU
         const auto dir = fs::path("/sys/devices/system/cpu") / ("cpu" + std::to_string(id));    // 拓扑目录
-        cpu.running_class = CLASS_NR;
+        cpu.running_source = SOURCE_NR;
         cpu.capacity = cpu_property(dir / "cpu_capacity", 1024);
         cpu.llc = cpu_property(dir / "cache/index3/id", id);
         max_capacity = std::max(max_capacity, cpu.capacity);

@@ -3,6 +3,7 @@ mysql:
   mysqld_path: /usr/sbin/mysqld
   pid_file: /run/mysqld/mysqld.pid
   bpffs_root: /sys/fs/bpf
+  dedicated_connections: true      # OLTP、OLAP 分用长连接时保留业务类别，混用连接时关闭
 
   # 分类器登记已有线程，锁依赖和后台采样也使用这组本机连接参数。
   connection:
@@ -12,9 +13,9 @@ mysql:
 
   rules:
     OLTP: LATENCY                   # 在线请求
-    OLAP: THROUGHPUT                # 仅在分析请求执行期间生效
+    OLAP: THROUGHPUT                # 分析请求
     ACCEPTOR: LATENCY               # 监听并接收新连接
-    CONNECTION: LATENCY             # 连接初始化、等待命令及命令返回后的默认类别
+    CONNECTION: LATENCY             # 新连接和无标签命令的默认类别
     REDO: LATENCY                   # Redo 写入、刷盘和两类完成通知
     LOG: DEFAULT                    # 检查点等其他日志工作
     FLUSH: DEFAULT                  # 数据页刷新

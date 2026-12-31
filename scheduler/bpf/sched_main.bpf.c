@@ -84,7 +84,7 @@ void BPF_PROG(sched_running, struct task_struct *p)
     task->ready_at = 0;
     task->last_cpu = id;
     task->exec_start = p->se.sum_exec_runtime;
-    cpu->running_class = cls;
+    cpu->running_source = source;
     cpu->running_since = now;
     start_slice(p, task, cpu, id);
 }
@@ -101,7 +101,7 @@ void BPF_PROG(sched_tick, struct task_struct *p)
     struct cpu_ctx *cpu = cpu_state(id);    // 本地调度记录
     if (!cpu)
         return;
-    if (collect_stats && sched_class(source) != cpu->running_class) {
+    if (collect_stats && sched_class(source) != running_class(cpu)) {
         struct sched_stats *s = stats();                 // 两类调度队列之间的变化
         struct request_decisions *row = decisions(p);    // 仅关联当前仍在处理的请求
         if (s)
@@ -112,7 +112,7 @@ void BPF_PROG(sched_tick, struct task_struct *p)
     charge_runtime(p, task, cpu, true);
     rebase_vruntime(p, task, cpu, id, source);
     cpu->running_since = bpf_ktime_get_ns();
-    cpu->running_class = sched_class(source);
+    cpu->running_source = source;
     if (p->scx.slice)
         start_slice(p, task, cpu, id);
 }
@@ -130,7 +130,7 @@ void BPF_PROG(sched_stopping, struct task_struct *p, bool runnable)
     __u32 cls = sched_class(task->source);          // 本段实际结算的类别
     __u64 head = head_vruntime(dsq_id(id, cls));    // 等待线程的最小排序键
     advance_task_vtime(cpu, cls, min_ns(task->vruntime, head));
-    cpu->running_class = CLASS_NR;
+    cpu->running_source = SOURCE_NR;
     task->ready_at = runnable ? bpf_ktime_get_ns() : 0;
 }
 

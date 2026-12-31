@@ -69,7 +69,7 @@ CPU、锁、MySQL 内部阶段、阻塞栈和普通文件统计都依赖 `mysql.
 | 等待者与阻塞者的关系 | `performance_schema.threads`、`performance_schema.data_lock_waits` |
 | 后台线程和实例状态 | `performance_schema.threads`、`performance_schema.events_waits_summary_by_thread_by_event_name` 和 `SHOW GLOBAL STATUS` |
 
-开启相应功能前，确认 Performance Schema 已启用且账号可读取这些对象。文件等待还取决于对应 instrument 是否启用及计时。MySQL 用户态探针按 8.4 的 C++ 符号挂载。内核需支持相应 BTF、调度跟踪点、环形缓冲区，文件探针另需支持目标 VFS 函数的 fentry 和 fexit。只有运行自定义调度器时才依赖 sched_ext。
+开启相应功能前，确认 Performance Schema 已启用且账号可读取这些对象。文件等待还取决于对应 instrument 是否启用及计时。MySQL 用户态探针按 8.4 的 C++ 符号挂载。内核需支持相应 BTF、调度跟踪点、环形缓冲区，文件探针另需支持目标 VFS 函数的 fentry 和 fexit。分类器和 MySQL 阶段入口探针需要内核提供 `bpf_preempt_disable` 和 `bpf_preempt_enable`。只有运行自定义调度器时才依赖 sched_ext。
 
 ```bash
 cmake -S . -B build
@@ -145,7 +145,7 @@ cmake --build build -j4
 
 [Server::open_probe()](../collector/mysql/mysql_collector.h) 打开各模块的逐请求探针，并在加载前绑定分类器创建的 [context_map](../common/mysql_context.bpf.h)。调度事件使用被切出、切入或唤醒的目标 TID。运行在请求线程上的函数探针可直接调用 [current_request()](../collector/mysql/collect.bpf.h)。取得有效关联后，探针才更新本模块的表。等待锁时，线程即使暂时没有运行，它和请求之间的关联也会保留。
 
-命令返回时，`collect_request_end()` 先解除 `context_map` 中的关联，再填写 `request_map` 中已有记录的 `end_ns`，无需在结束时申请新表项。随后 `request_end()` 将工作线程恢复为 `CONNECTION`，使其按默认类别等待下一条 SQL。`request_map` 中的 `task_class` 保留本条命令入口识别出的类别。分析已结束的请求时，应读取 `request.jsonl`，不能用线程表中的当前类别反推。
+命令返回时，`collect_request_end()` 先查到请求记录，再短暂禁止抢占，读取结束时间、删除 `context_map` 中的关联、写入 `end_ns`，随后恢复抢占。这样可以避免 CPU 探针在结束时间之后继续记录该请求的运行起点。专用连接保留本条命令的业务类别，混用连接恢复 `CONNECTION`。`request_map` 中的 `task_class` 保留本条命令入口识别出的类别。分析已结束的请求时，应读取 `request.jsonl`，不能用线程表中的当前类别反推。
 
 ### 4.2 哪张表由谁维护
 
@@ -236,7 +236,9 @@ ready_ns = wakeup_ready_ns + requeue_ready_ns
 | `collect_page` | `Buf_fetch_normal::get`、`Buf_fetch_other::get` | 数据页获取函数耗时，包含可能的缓存命中 |
 | `collect_event_wait` | `os_event::wait_low`、`os_event::wait_time_low` | InnoDB 内部事件等待函数耗时 |
 
-首次进入选中的函数时，`stage_enter()` 将该阶段的起点和请求记录一次写入 `userspace_map`。后续进入和返回都只更新相应阶段。解析、执行和提交可以嵌套，分别保留起点，避免内层函数覆盖外层计时。`userspace.jsonl` 只列出这条请求实际进入的阶段。每个阶段包含完整调用次数 `count`、累计时间 `total_ns`、最长时间 `max_ns` 和未返回的调用层数 `open_calls`。[span.h](../collector/mysql/span.h) 只结算同类嵌套的最外层调用。不同阶段可以相互包含，例如执行期间进入提交函数，提交函数又触发 binlog 同步，三段时间不能直接相加。没有命中探针的路径不会产生对应字段。
+`stage_enter()` 调用 `record_stage()`，首次命中时将该阶段的起点和请求记录一次写入 `userspace_map`。入口探针使用与分类器相同的抢占保护，防止另一条连接在同一 CPU 上覆盖尚未写入表中的阶段记录。探针返回前即恢复抢占。
+
+后续进入和返回都只更新相应阶段。解析、执行和提交可以嵌套，分别保留起点，避免内层函数覆盖外层计时。`userspace.jsonl` 只列出这条请求实际进入的阶段。每个阶段包含完整调用次数 `count`、累计时间 `total_ns`、最长时间 `max_ns` 和未返回的调用层数 `open_calls`。[span.h](../collector/mysql/span.h) 只结算同类嵌套的最外层调用。不同阶段可以相互包含，例如执行期间进入提交函数，提交函数又触发 binlog 同步，三段时间不能直接相加。没有命中探针的路径不会产生对应字段。
 
 ### 5.5 阻塞时的调用栈
 
@@ -272,11 +274,11 @@ ready_ns = wakeup_ready_ns + requeue_ready_ns
 
 ## 7. 已验证的范围
 
-### 7.1 当前版本的功能验证
+### 7.1 混用连接的功能验证
 
 在 Linux 6.18.15 和 MySQL 8.4.13 上联合运行分类器、默认服务端采集器和调度器。5 条带标签的 SQL 分别产生 5 条请求记录和 5 条 CPU 记录，逐条核对了类别和命令耗时。3 条 OLAP 在返回后恢复连接默认类别，文件中仍记为吞吐型。未带标签的命令不计入请求记录。导出后请求表和关联表均为空，写表失败、事件丢失与未完成记录均为零。
 
-单独运行分类器时，命令返回探针仍负责恢复默认类别，未创建 `request_map` 和 `context_map`。测试过程见[线程分类模块](classifier_readme.md#8-验证范围)。
+混用连接单独运行分类器时，命令返回探针仍负责恢复默认类别。专用连接只有在开启请求采集时才加载该探针。两种模式下，单独运行分类器都不创建 `request_map` 和 `context_map`。测试过程见[线程分类模块](classifier_readme.md#8-验证范围)。
 
 ### 7.2 此前的采集组合测试
 
