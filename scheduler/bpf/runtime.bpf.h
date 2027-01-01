@@ -48,7 +48,7 @@ static __always_inline void rebase_vruntime(struct task_struct *p, struct task_c
     __u64 base = dst->entity[cls].task_vtime;           // 目标队列的时间基准
     bool changed = sched_class(task->source) != cls;    // 两个 BATCH 来源之间切换不改变排序
     // 只有新加入本核竞争时才限制唤醒补偿。最后一个线程出队运行时仍在参与竞争。
-    if ((task->sleeping || changed || task->vtime_cpu != cpu) &&
+    if (!policy.latency_share && (task->sleeping || changed || task->vtime_cpu != cpu) &&
         running_class(dst) != cls && !queued(cpu, cls))
         activate_class(dst, cls);
     if (task->vtime_cpu < 0 || changed) {
@@ -122,7 +122,13 @@ static __always_inline void charge_runtime(struct task_struct *p, struct task_ct
         return;
 
     task->vruntime += weighted_time(delta, p->scx.weight);
-    cpu->entity[cls].vruntime += weighted_time(delta, class_weight(cls));
+    if (policy.latency_share) {
+        bool other = queued(task->vtime_cpu, cls ^ 1) != 0;    // 对方可能已由另一 CPU 取走
+        account_service(&cpu->service, cls, total, delta, other, policy.latency_share,
+                        policy.service_cap_ns, cpu->service.arrival ? bpf_ktime_get_ns() : 0);
+    } else {
+        cpu->entity[cls].vruntime += weighted_time(delta, class_weight(cls));
+    }
     if (counters && task->source < SOURCE_NR)
         counters->source[task->source].runtime_ns += delta;
     if (cls == CLASS_LATENCY) {

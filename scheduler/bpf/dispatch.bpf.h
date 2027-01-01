@@ -46,6 +46,9 @@ static __always_inline bool try_keep_running(struct task_struct *p, struct task_
     }
     __u64 slice;    // 本轮可续跑时间
     if (cls == CLASS_LATENCY) {
+        // 独立预算已决定类别。只有同类还在排队时，连续额度才需要让给另一线程。
+        if (policy.latency_share)
+            contested = peers;
         if (contested && task->burst_used >= policy.latency_burst_budget_ns) {
             struct sched_stats *s = stats();    // 因连续额度不足拒绝续跑
             if (collect_stats && s)
@@ -107,7 +110,9 @@ void BPF_PROG(sched_dispatch, __s32 id, struct task_struct *prev)
     __u32 bat = queued(id, CLASS_BATCH);      // BATCH 队列长度
     // 原线程还未重新入队，也参与本轮类别选择。
     struct class_decision d = decide_class(cpu, current, 0, lat || current == CLASS_LATENCY,
-                                          bat || current == CLASS_BATCH);
+                                          bat || current == CLASS_BATCH, 0);
+    if (policy.latency_share && (lat || current == CLASS_LATENCY) && (bat || current == CLASS_BATCH))
+        ++cpu->service.choices[d.winner];
     if (collect_stats) {
         struct sched_stats *s = stats();    // 只统计本核派发，其他位置的试算不计入
         if (s) {
@@ -135,7 +140,7 @@ void BPF_PROG(sched_dispatch, __s32 id, struct task_struct *prev)
     if (task || !policy.scan)
         return;
 
-    __u32 first = decide_class(cpu, CLASS_NR, 0, true, true).winner;    // 首选从远端取回的类别
+    __u32 first = decide_class(cpu, CLASS_NR, 0, true, true, 0).winner;    // 首选从远端取回的类别
     if (!steal_task(id, cpu, first))
         steal_task(id, cpu, first ^ 1);
     cpu->cursor += policy.scan;

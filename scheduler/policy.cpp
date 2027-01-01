@@ -36,6 +36,22 @@ sched_policy read_policy(const YAML::Node &config) {
         p.latency_burst_budget_ns < p.latency_slice_ns || p.batch_max_epoch_ns < p.batch_min_epoch_ns ||
         p.batch_round_ns < p.batch_min_epoch_ns || p.batch_min_run_ns > p.batch_min_epoch_ns)
         throw std::runtime_error("请检查两类权重、时间片及运行额度的取值");
+    if (const auto service = config["service"]) {
+        const auto online = service["latency"].as<__u32>();    // 两项共同定义一份完整的 CPU 容量
+        const auto batch = service["batch"].as<__u32>();       // 普通线程也使用这一份
+        if (!online || online >= SERVICE_SCALE || batch != SERVICE_SCALE - online)
+            throw std::runtime_error("两类服务份额必须为正且总和为 10000");
+        p.latency_share = online;
+        // 只在加载时根据权重差确定短时优先幅度，不改变竞争份额或时间片。
+        const __s64 diff = __s64(p.latency_weight) - p.batch_weight;    // 允许负向偏好
+        const __s64 sum = __s64(p.latency_weight) + p.batch_weight;     // 两项权重已验证
+        p.service_bias_ns = __int128(ns(service["preference_us"])) * diff / sum;
+        // 限制跨段保留的欠账。实际调度间隔可长于配置片长，两者独立。
+        p.service_cap_ns = ns(service["history_us"]);
+        if (p.service_cap_ns <= __u64(std::abs(p.service_bias_ns)))
+            throw std::runtime_error("保留差额必须大于优先服务幅度");
+    }
+
     if (p.scan > 32)
         throw std::runtime_error("balance.scan 的取值范围为 0 到 32");
     return p;

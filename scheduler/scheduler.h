@@ -16,8 +16,13 @@ enum sched_source {
     SOURCE_NR,                             // 来源数量，兼作 CPU 空闲标记
 };
 
+#include "service.h"
+
 // 启动时写入 BPF 只读区，时间统一为纳秒。
 struct sched_policy {
+    __u32 latency_share;         // 响应类目标份额，万分数，零沿用原有加权虚拟时间
+    __s64 service_bias_ns;       // 正数优先响应类，负数优先 BATCH
+    __u64 service_cap_ns;        // 可跨运行段保留的最大服务差额
     __u32 latency_weight;                  // 响应型权重
     __u32 batch_weight;                    // BATCH 权重
     __u64 latency_slice_ns;                // 响应型基础时间片
@@ -50,6 +55,7 @@ struct cpu_ctx {
     struct cpu_class_ctx entity[CLASS_NR];    // 两个类别各自的时间记录
     __u64 running_since;                      // 当前运行段开始时刻
     __u64 batch_service_since_latency;        // 上次响应型运行后 BATCH 获得的时间
+    struct service_account service;           // 仅此 CPU 的竞争服务记录
     __u32 cursor;                             // 下一次空闲扫描的起点
 };
 
@@ -95,7 +101,7 @@ struct request_decisions {
 namespace YAML { class Node; }
 struct sched_main_bpf;
 
-// 从 YAML 读取固定权重、时间片和负载均衡参数。
+// 从 YAML 读取固定份额、权重、时间片和负载均衡参数。
 sched_policy read_policy(const YAML::Node &config);
 
 // 在加载前写入本次运行使用的固定策略。

@@ -1,6 +1,6 @@
 # AppSched 源码导读
 
-本文按当前工作区的 AppSched 源码讲解。阅读时先追一笔业务，弄清各进程交换的是什么数据，再看单个模块。文末的源码索引按文件列出了入口、结构体和函数所在行。所有示例中，除注明来自 M2 的记录外，线程号和分段时长均为讲解用的假设值。
+本文以一笔订单更新为例，说明各进程如何传递业务信息、采集请求数据并参与调度。文末按文件列出入口、结构体和函数所在行。示例中的编号与时长仅用于解释字段和计算方法。
 
 | 想弄清的问题 | 从这里开始 |
 |---|---|
@@ -73,26 +73,26 @@
 
 ## 2. 贯穿全项目的编号和数据结构
 
-### 2.1 先看一笔真实业务
+### 2.1 一笔业务的记录
 
-上次实验的 [原始记录](../results/load_calibration_kvm/records.tar.gz) 中，`records/reference/results/M2_mysql_workload/work.jsonl` 有下面这一行。为方便阅读调整了排版。
+开启 `collect_work` 后，客户端采集器会将业务记录写入 `work.jsonl`。以下示例包含四次 SQL 请求。
 
 ```json
 {
   "work_id": 48169,
   "business_type": 1,
   "task_type": 3,
-  "submit_ns": 259982477039,
-  "begin_ns": 259982496605,
-  "end_ns": 259983330248,
+  "submit_ns": 1000000000,
+  "begin_ns": 1000020000,
+  "end_ns": 1000850000,
   "request_count": 4,
   "state": "SUCCESS"
 }
 ```
 
-这笔交易从提交到完成共 **853.209 微秒**。提交后等工作线程领取用了 **19.566 微秒**，从开始执行到业务结束用了 **833.643 微秒**。同一组的 `work_id=48167` 是一份报表，发了 30 条 SQL，总耗时 62.808389 毫秒。
+这笔事务从提交到完成共 850 微秒。其中，提交后等待工作线程领取用了 20 微秒，从领取到完成用了 830 微秒。
 
-M2 的 `metadata.json` 显示只开了 `collect_work`。因此这两笔业务的总时间与请求数有原始记录，下面用于解释的服务端 TID、每条 SQL 的分段耗时不能从这份记录中还原。
+业务记录只包含整笔任务的时间和请求数。要找到具体 SQL 的执行线程和各阶段用时，还需开启两端的请求采集和相应的服务端探针。
 
 | 编号 | 谁产生 | 有效范围 |
 |---|---|---|
@@ -242,8 +242,6 @@ OPEN 的 `next_arrival` 使用从启动算起的绝对时间。第 n 项下标�
 | 6 | `category_sales` | 再连接商品表，按日、类别汇总销量和成交金额 |
 
 后三种都调用 `run_report`。它只处理已完成订单，按左闭右开的日期段串行查询。30 天、每次 1 天产生 30 条 SQL，每次 7 天则是 5 条，最后一次仅 2 天。任务结束代表所有分段查询均返回，程序没有把分段结果合成为面向用户的报表文件，也没有显式把 30 条查询包进同一数据库事务。
-
-**版本边界**　主工程的 `TaskType` 只到 6。前一轮新订单和付款登记使用归档中 `records/harness/orders.py` 生成的临时副本，编号为 7、8。当前仅修改正式 YAML 无法启用这两种任务。
 
 ### 3.6 三个属性如何到达 MySQL
 
@@ -648,7 +646,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 ### 9.2 C++ 加载器与策略配置
 
-[调度端 scheduler.cpp](../scheduler/scheduler.cpp) 的 `main` 读取 [scheduler.yaml](../config/scheduler.yaml)，调用 [policy.cpp](../scheduler/policy.cpp) 的 `read_policy`。`ns` 把微秒乘 1,000。`read_policy` 读取并核对权重、额度、上限和扫描数量。`apply_policy` 把 `sched_policy` 写入只读区，把扫描上限限制为可能 CPU 数减一。当前不会根据 P99、锁或报表进度在线改权重。
+[调度端 scheduler.cpp](../scheduler/scheduler.cpp) 的 `main` 读取 [scheduler.yaml](../config/scheduler.yaml)，调用 [policy.cpp](../scheduler/policy.cpp) 的 `read_policy`。`ns` 把微秒乘 1,000。`read_policy` 读取并核对权重、时间片和扫描数量。配置了 `service` 时，它还会校验两类份额与差额上限，计算短期偏好阈值。`apply_policy` 把 `sched_policy` 写入只读区，把扫描上限限制为可能 CPU 数减一。权重和服务预算只在启动时读取。
 
 | 加载器函数 | 对调度的影响 |
 |---|---|
@@ -659,15 +657,19 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | `main` 的装载步骤 | 按 `libbpf_num_possible_cpus` 设置数组大小，加载 BPF 后填 CPU 状态，再通过 `bpf_map__attach_struct_ops` 挂上 `appsched`。`check` 统一处理错误 |
 | `wait_for_exit` | 每秒检查停止信号、内核退出消息和 thread_map ID。分类器替换表时不能继续使用原来的引用。这里没有每秒重新计算调度策略 |
 | `print_stats` | 卸载后取键 0，汇总各 CPU 的四种来源运行、就绪、次数以及直派、抢占请求、额度增长、跨核取任务和实际换核次数 |
+| `print_service` | 启用独立预算时，卸载后逐核输出差额、各类实际用量、确认竞争和未确认的用量，以及派发胜出次数 |
 
-[scheduler.h](../scheduler/scheduler.h) 的 `sched_policy` 全部字段及当前参数如下。时间列为配置中的微秒，BPF 侧都转换为纳秒。
+[scheduler.h](../scheduler/scheduler.h) 的 `sched_policy` 字段如下。时间参数从微秒换算为纳秒。`service` 段默认处于注释状态，表中列出启用该段后的示例值。
 
 | YAML 项 | 结构字段 | 当前值与含义 |
 |---|---|---|
-| `latency.weight、batch.weight` | `latency_weight、batch_weight` | 200 与 100。影响类间虚拟时间的增长 |
+| `latency.weight、batch.weight` | `latency_weight、batch_weight` | 200 与 100。默认决定类别虚拟时间的增速，启用独立预算后只决定短期偏好 |
+| `service.latency、service.batch` | `latency_share` | 6667 与 3333。两者为正且总和为 10000，因此只需存第一项。省略整段时该字段为零 |
+| `service.preference_us` | `service_bias_ns` | 2000 乘以两类权重差与权重和的比值，示例得到 666666 纳秒 |
+| `service.history_us` | `service_cap_ns` | 5000，限制单个 CPU 保留的服务差额，须大于偏好阈值的绝对值 |
 | `latency.slice_us` | `latency_slice_ns` | 1,000，响应型基础时间片 |
-| `latency.burst_us` | `latency_burst_budget_ns` | 2,000，有竞争时限制响应型原线程直接续跑 |
-| `latency.max_debt_us` | `class_max_debt_ns` | 1,000，允许响应型类别虚拟时间领先的幅度 |
+| `latency.burst_us` | `latency_burst_budget_ns` | 2,000，限制响应型线程直接续跑。独立预算模式下仅在同类排队时生效 |
+| `latency.max_debt_us` | `class_max_debt_ns` | 1,000，默认加权模式下允许响应型虚拟时间领先的幅度 |
 | `batch.min_epoch_us、max_epoch_us` | `batch_min_epoch_ns、batch_max_epoch_ns` | 1,000 至 8,000，连续计算线程初始和目标上限 |
 | `batch.round_us` | `batch_round_ns` | 16,000，新一轮按同类人数分配时的参考量 |
 | `batch.min_run_us` | `batch_min_run_ns` | 普通和未登记线程默认保护 500 微秒，吞吐型不额外保护 |
@@ -707,7 +709,8 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 **每颗 CPU 一份 `cpu_ctx`**。`cpu_ctxs` 为普通 BPF ARRAY，以 CPU 编号索引。`cpu_state(id)` 既可取当前 CPU，也可估算其他 CPU 负载。
 
 - `llc、node、capacity` 保存硬件拓扑和相对算力。`running_source、running_since` 保存本段运行的线程来源和开始时刻。空闲时来源为 `SOURCE_NR`，`running_class()` 将其映射为 `CLASS_NR`，其余来源映射到 LATENCY 或 BATCH。
-- `entity[2]` 中每项是 `cpu_class_ctx`。其 `vruntime` 是**整个类别**获得过的加权运行时间，`task_vtime` 是**类别内部线程**用于对齐的排序基准。
+- `entity[2]` 中每项是 `cpu_class_ctx`。其 `vruntime` 是默认模式下**整个类别**获得过的加权运行时间，`task_vtime` 是**类别内部线程**用于对齐的排序基准。
+- `service` 是 [service_account](../scheduler/service.h)，独立预算模式下保存本核服务差额、竞争区间的计时边界和两类累计量。
 - `batch_service_since_latency` 保存从上一次响应型记账后 BATCH 实际获得的时间。`cursor` 保存下次跨核扫描的相对起点。
 
 **每颗 CPU 一份 `sched_stats`**。它所在的是 PERCPU_ARRAY，固定查键 0 得到当前执行回调的 CPU 对应的副本。`stats()` 返回这个副本。它与可指定任意 CPU 的 `cpu_ctxs` 用途不同。
@@ -754,7 +757,17 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 `queued` 调用内核接口查询自定义 DSQ 长度，不含正在执行的线程。`head_vruntime` 用 DSQ 迭代器取首项排序键，不弹出线程，队列为空时返回最大无符号值。`min_ns` 是统一取较小上限的辅助函数。
 
-### 9.6 两层虚拟时间为什么要分开
+### 9.6 类间与类内的记账
+
+默认按类别虚拟时间选择下一类线程。启用[独立 CPU 服务预算](scheduler_readme.md)后，调度器改用本核的服务差额来选择类别。两种模式都按线程自己的虚拟时间进行类内排序。
+
+[service.h](../scheduler/service.h) 只维护一个带符号的差额。设 LATENCY 的目标份额为 p。确认竞争的 t 纳秒内，若运行 LATENCY，差额增加 (1−p)t，若运行 BATCH，差额减少 pt。实现中把差额乘以 10000 保存，避免使用浮点运算。
+
+1. `service_begin` 记录运行起点和另一类是否正在等待。若另一类在运行中途才入队，`arbitrate_cpu` 记录相遇时刻，`shared_runtime` 将竞争时间限制在相遇之后。
+2. `account_service` 按实际运行增量累计 `served`。独占部分由 `repay_service` 抵扣该类先前少得到的服务，抵到零为止。若结算时另一类已离开，将无法确认的部分计入 `uncertain`。确认仍在竞争的部分计入 `contested`，由 `service_change` 更新差额并限制在配置范围内。
+3. `batch_due` 判断差额是否超过短期偏好阈值。新线程入队时可用尚未结算的竞争用量试算，试算不写回差额。线程迁移后，已结算的服务仍留在原 CPU。
+
+下表中的类别虚拟时间和 `activate_class` 仅用于默认加权模式。
 
 [runtime.bpf.h](../scheduler/bpf/runtime.bpf.h) 中 `weighted_time(runtime,weight)` 返回整数 `runtime × 100 / weight`。`class_weight` 取得当前类别的权重，`base_slice` 取得对应基础片。
 
@@ -766,7 +779,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 举例说明。某个响应型线程实际运行 600 微秒，所在类别的虚拟时间增加 300 微秒。另一个 BATCH 线程运行同样久，所在类别的虚拟时间增加 600 微秒。两条线程各自用于排队的排序键还要按它们自己的内核权重另算。类权重 200 不会把在线线程的每个时间片直接翻倍。
 
-`charge_runtime` 读取本线程的内核累计执行时间，减去 `exec_start`，随即把起点推进到新值。这样 dispatch 先记了一次，稍后 stopping 只补记尚未结算的时间。增量同时更新类内排序、类别虚拟时间和来源运行统计。响应型增加 `burst_used` 并将本 CPU 的 `batch_service_since_latency` 清零。BATCH 增加已服务时长，有剩余额度时再调用 `charge_batch`。
+`charge_runtime` 读取本线程的内核累计执行时间，减去 `exec_start`，随即把起点推进到新值。这样 dispatch 先记了一次，稍后 stopping 只补记尚未结算的时间。增量更新类内排序和来源运行统计，并按配置计入类别虚拟时间或本核服务差额。响应型增加 `burst_used` 并将本 CPU 的 `batch_service_since_latency` 清零。BATCH 增加已服务时长，有剩余额度时再调用 `charge_batch`。
 
 `activate_class` 在某类重新加入本核、且本类既没有在运行也没有排队的线程时，限制它从空闲期带回的虚拟时间优势。上限为两个本类基础时间片折算的虚拟时间。BATCH 还要与 `class_max_debt_ns` 取较小值，避免刚唤醒就因空闲期的时间差得到整段补偿。`rebase_vruntime` 另行处理线程在同类队列里的位置。
 
@@ -778,7 +791,9 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 [class_policy.bpf.h](../scheduler/bpf/class_policy.bpf.h) 的 `decide_class` 输入当前 CPU 记录、当前类别、未记账估计时间以及两类候选是否存在。返回 `class_decision{winner,protected_run,budget}`。`winner` 是建议类别，`protected_run` 表示是否命中 BATCH 短时保护，`budget` 是按这次比较允许继续运行的时间上限。
 
-只有一类有工作时，直接选它，不额外施加类间预算。两类都在竞争时，先把当前段的估算用量加到对应虚拟时间。令 L 为响应型的虚拟时间，B 为 BATCH 的虚拟时间，阈值 T 为 B 加 `max_debt`。源码的判断顺序很重要。
+只有一类有工作时，直接选它，不额外施加类间预算。两类都在竞争且启用独立预算时，若差额超过阈值，优先派发 BATCH。否则优先派发 LATENCY，普通及未登记线程仍可补足最短运行保护。通常以胜出类别的基础时间片作为下一次比较前的额度上限。目标份额不直接换算成时间片。
+
+默认加权模式下两类都在竞争时，先把当前段的估算用量加到对应虚拟时间。令 L 为响应型的虚拟时间，B 为 BATCH 的虚拟时间，阈值 T 为 B 加 `max_debt`。源码的判断顺序很重要。
 
 ```text
 若 L > T
@@ -822,11 +837,11 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 1. 如果旧线程仍带 `SCX_TASK_QUEUED` 且 CPU 仍有当前类别，先结算它刚才的实际用量，让尚未回队的旧线程也参加本次比较。
 2. 读取本地两条自定义 DSQ 长度，调用 `decide_class`。启用扩展统计时 `count_depth` 分为 0、1、2～3、至少 4 四档，记录真正的派发竞争结果。
 3. 若旧线程所属类别胜出且当前分类与记账来源仍一致，`try_keep_running` 比较同类队首。响应型严格比较排序键。BATCH 允许不超过让行粒度的领先。
-4. 响应型有竞争且 `burst_used` 已达到 2 毫秒时，拒绝直接续跑。尚有剩余时，最多续一个基础片，同时受剩余 burst 和类间预算限制。BATCH 有同类在等且额度已用完时，也会拒绝直接续跑。有资格时设置剩余 slice，返回内核。
+4. 默认模式下任一类排队时，响应型线程受 `burst_used` 限制。独立预算模式下仅在本核有同类等待时使用该限制。连续额度用尽后拒绝直接续跑，未用尽时最多续一个基础片，并受剩余连续额度和类间决策限制。BATCH 有同类在等且额度已用完时，也会拒绝直接续跑。
 5. 不能续跑就调用 `scx_bpf_dsq_move_to_local`，先尝试胜出类别，取不到再尝试另一类。队首可能刚被其他 CPU 取走。候选类别胜出和具体线程最终获得 CPU 是两个步骤。
 6. 本地没取到、没有可续跑的旧线程且允许扫描时，`steal_task` 估计其他 CPU 的排队量，扣掉一份基础片和迁移成本，选有正收益的来源。按偏好先尝试一类，再尝试另一类，实际移动仍受内核约束。最后更新扫描游标。
 
-**四个时间参数不可混用。** 1 毫秒基础片限制单次分配，2 毫秒 burst 限制有竞争时的直接续跑，1 毫秒 max_debt 是类别之间允许的虚拟时间差，min_run 控制普通及未登记线程的额外保护，默认 500 微秒。在队列重新选择、直派或无竞争等路径下，不能把 burst 解读成每个线程永远不能连续运行超过 2 毫秒。运行中的额度会变化，两类的配置权重在这一版中保持不变。
+**四个时间参数不可混用。** 1 毫秒基础片限制单次分配，2 毫秒 burst 限制有竞争时的直接续跑，1 毫秒 max_debt 是默认模式下允许的类别虚拟时间差，min_run 控制普通及未登记线程的额外保护，默认 500 微秒。在队列重新选择、直派或无竞争等路径下，不能把 burst 解读成每个线程永远不能连续运行超过 2 毫秒。运行中的额度会变化，两类的配置权重在这一版中保持不变。
 
 <a id="trace"></a>
 
@@ -834,7 +849,7 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 ### 10.1 以第 48169 笔修改为例
 
-原始 M2 只有任务时间。下面说明在**同时启用两端请求采集和相关探针**的另一轮里，应该怎样把同样一笔修改找出来。为便于演示，沿用 48169 和假设的服务端 TID 7421。
+假设同时开启两端请求采集和相应的服务端探针。沿用前面的订单更新示例，设 `work_id` 为 48169，处理这笔事务的 MySQL 线程号为 7421。
 
 | 时刻 | 客户端 | 服务端及其映射 |
 |---|---|---|
@@ -885,11 +900,11 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 - **业务来源与线程角色**已经接入调度，任意 MySQL 客户端都能自动识别其业务意图的功能尚未实现。命令标签需要负载端配合。
 - **按线程运行情况改变 BATCH 额度**已经实现。按业务进度、报表交付量或 P99 自动改两类权重仍未实现。`policy.cpp` 的职责止于读取并应用固定策略。
 - **锁依赖采样**可辅助定位问题。目前没有完整逐次锁依赖追踪、时间片转让或锁持有者优先级继承。
-- **已有数据可复算**，但当时没挂的探针无法事后补出请求级证据。上次 M2 可展示客户端尾延迟变化，不能由它还原每条 SQL 的 CPU 时间分布。
+- **采集范围**决定可追溯的细节。只记录客户端业务时长时，无法从中还原各条 SQL 的 CPU 时间。
 
 <a id="project"></a>
 
-## 11. 配置、构建和实验文件
+## 11. 配置、构建和项目文档
 
 ### 11.1 六个配置文件
 
@@ -899,10 +914,8 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | [mysql_workload.yaml](../config/mysql_workload.yaml) | `mysql` 的 TCP、库名和登录参数由初始化与负载共用。`runner` 的 MIX、OPEN、预热 60 秒和测量 300 秒。单独运行 OLTP、OLAP 时分别 32 和 8 条连接，混合时 28 和 4。默认每秒 100 笔、每分钟 2 份，等待队列上限 4,096 和 32 |
 | [classifier.yaml](../config/classifier.yaml) | 分类器入口的程序和配置文件列表 |
 | [mysql_classifier.yaml](../config/mysql_classifier.yaml) | mysqld 路径、PID 文件、bpffs 根目录、查询本机 Performance Schema 的账户与套接字、密码环境变量名及分类规则 |
-| [collector.yaml](../config/collector.yaml) | 实验名称、输出目录、刷写间隔。客户端默认开业务和请求。服务端默认开请求与 CPU，首次唤醒、锁、文件与设备、内部阶段、阻塞栈、后台、调度统计默认关。子项为真仍需其父模块 enabled 为真 |
-| [scheduler.yaml](../config/scheduler.yaml) | 目标分类器配置、两类权重、时间片、额度、迁移扫描策略。单位微秒，权重和扫描数除外 |
-
-以上是仓库配置。用于举例的 M2 用了独立配置，预热 15 秒、测量 60 秒，8 条在线连接、3 条分析连接，每秒 3,200 笔事务，每分钟 660 份报表。不要把仓库默认值当成上次实验参数。
+| [collector.yaml](../config/collector.yaml) | 实验名称、输出位置、刷写间隔。客户端默认开业务和请求。服务端默认开请求与 CPU，首次唤醒、锁、文件与设备、内部阶段、阻塞栈、后台、调度统计默认关。子项为真仍需其父模块 enabled 为真 |
+| [scheduler.yaml](../config/scheduler.yaml) | 分类器配置、两类权重、时间片和迁移参数。默认按加权虚拟时间调度，取消 `service` 段的注释并重启即可启用独立服务预算 |
 
 ### 11.2 为什么有 .bpf.c、.bpf.h、.skel.h 和 .cpp
 
@@ -922,25 +935,15 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 - [yaml-cpp.cmake](../cmake/yaml-cpp.cmake) 将 `third_party/yaml-cpp` 作为静态库依赖，关闭附加工具和测试。Python 初始化脚本另外使用 PyYAML。
 - `build/bin、build/lib、build/generated、build/include、build/third_party` 分别存程序、库、BPF 生成物、构建头文件和依赖中间产物。通常从手写的 C/C++ 或 CMake 修改，生成文件会在构建时更新。
 
-### 11.3 项目文档与离线脚本
+### 11.3 项目文档
 
-[README](../README.md) 是项目入口，[DESIGN](../DESIGN.md) 讲整体思路，[DEVELOPMENT](../DEVELOPMENT.md) 包含后续计划。各模块独立文档有 [初始化](mysql_workload_init_readme.md)、[负载](mysql_workload_readme.md)、[分类](classifier_readme.md)、[采集](collector_readme.md) 和 [调度](scheduler_readme.md)。规划内容与已实现代码要分开看。
-
-`analysis/` 与 `scripts/` 当前为空。实验目录已有独立复算脚本，它们针对当时的固定速率、工作类型和记录格式编写，未形成解析所有服务端采集文件的统一分析程序。
-
-| 目录 | 文件及用途 |
-|---|---|
-| [早期纯在线与混合组](../results/oltp_mix_kvm_3200_11/README.md) | `calibration.csv` 保存标定结果，`runs.csv` 保存各次运行，`summary.csv、diagnosis.csv` 汇总与诊断。`records.tar.gz` 为本轮归档 |
-| [连接与 Redo 对照](../results/mix_priority_kvm_3200_11/README.md) | [analyze.py](../results/mix_priority_kvm_3200_11/analyze.py) 的 `read_tasks` 核对业务号、请求数并切掉预热，`percentile、metrics、response` 计算时延和完成数，`diagnostic` 通过 `lines、innodb、cpu、schedstat` 读取计数并核对角色，`one_second` 观察短时波动，`save` 写 `summary.csv、diagnostics.csv、windows.csv`。原始数据在 `records.tar.gz` |
-| [负载与权重筛选](../results/load_calibration_kvm/README.md) | [analyze.py](../results/load_calibration_kvm/analyze.py) 的 `read_batch` 读试验计划，`group` 验证调度状态、任务和数据库计数。`quantile、rate_metrics` 计算时延和窗口完成量。`load_cpu` 通过 `read` 取进程和 CPU 快照，`scheduling_metrics` 通过 `redo` 读取日志线程调度统计，`status` 读 InnoDB 状态。写 [summary.csv](../results/load_calibration_kvm/summary.csv)。原始记录和临时新订单生成脚本在 `records.tar.gz` |
-
-最后一份复算脚本里的 `ok` 是测量段计划提交、最终成功的数量，`in_window` 是测量段内完成的数量，可能包含预热末尾提交的任务，`after_window` 是本段计划提交但结束时仍未完成的成功任务。`tp_planned_p99_ms` 参考计划时刻，`tp_p99_ms` 参考实际提交时刻。出现排队时，区分它们才能判断发送端是否已经落后。
+[README](../README.md) 介绍项目结构，[DESIGN](../DESIGN.md) 说明系统设计，[DEVELOPMENT](../DEVELOPMENT.md) 介绍配置和模块依赖。各模块的实现说明见[初始化](mysql_workload_init_readme.md)、[负载](mysql_workload_readme.md)、[分类](classifier_readme.md)、[采集](collector_readme.md)和[调度](scheduler_readme.md)。
 
 <a id="index"></a>
 
 ## 12. 源码索引
 
-下面列出本项目手写源码、配置、构建文件和实验复算脚本。链接指向本次阅读时的行号。编辑后若行号变化，可按符号名搜索。外部库、构建生成文件和归档副本不重复展开。表内分组以所在目录为准。
+以下按目录列出项目源码、配置与构建文件。点击符号名可跳转到相应定义。
 
 ### 根目录与构建
 
@@ -996,8 +999,8 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 | [classifier/classifier.cpp](../classifier/classifier.cpp) | [`start_classifier` 15](../classifier/classifier.cpp#L15) · [`main` 29](../classifier/classifier.cpp#L29) |
 | [classifier/mysql/mysql.bpf.c](../classifier/mysql/mysql.bpf.c) | [`accepting` 6](../classifier/mysql/mysql.bpf.c#L6) · [`current_mysql_tid` 9](../classifier/mysql/mysql.bpf.c#L9) · [`set_class` 16](../classifier/mysql/mysql.bpf.c#L16) · [`accept_begin` 29](../classifier/mysql/mysql.bpf.c#L29) · [`accept_end` 38](../classifier/mysql/mysql.bpf.c#L38) · [`new_thread` 47](../classifier/mysql/mysql.bpf.c#L47) · [`rename_thread` 59](../classifier/mysql/mysql.bpf.c#L59) · [`connection_begin` 74](../classifier/mysql/mysql.bpf.c#L74) · [`classify_request` 83](../classifier/mysql/mysql.bpf.c#L83) · [`request_begin` 115](../classifier/mysql/mysql.bpf.c#L115) · [`request_end` 125](../classifier/mysql/mysql.bpf.c#L125) · [`thread_exit` 139](../classifier/mysql/mysql.bpf.c#L139) |
 | [classifier/mysql/mysql.bpf.h](../classifier/mysql/mysql.bpf.h) | [`mysql_param` 6](../classifier/mysql/mysql.bpf.h#L6) · [`mysql_query` 17](../classifier/mysql/mysql.bpf.h#L17) · [`read_integer` 32](../classifier/mysql/mysql.bpf.h#L32) · [`read_tags` 47](../classifier/mysql/mysql.bpf.h#L47) · [`background_type` 76](../classifier/mysql/mysql.bpf.h#L76) |
-| [classifier/mysql/mysql.cpp](../classifier/mysql/mysql.cpp) | [`check` 28](../classifier/mysql/mysql.cpp#L28) · [`read_config` 34](../classifier/mysql/mysql.cpp#L34) · [`configure_bpf` 61](../classifier/mysql/mysql.cpp#L61) · [`pin_maps` 79](../classifier/mysql/mysql.cpp#L79) · [`checked_link` 97](../classifier/mysql/mysql.cpp#L97) · [`attach_uprobe` 104](../classifier/mysql/mysql.cpp#L104) · [`attach_probes` 113](../classifier/mysql/mysql.cpp#L113) · [`wait_for_exit` 130](../classifier/mysql/mysql.cpp#L130) · [`main` 138](../classifier/mysql/mysql.cpp#L138) |
-| [classifier/mysql/mysql_classifier.h](../classifier/mysql/mysql_classifier.h) | [`mysql_type` 7](../classifier/mysql/mysql_classifier.h#L7) · [`mysql_config` 20](../classifier/mysql/mysql_classifier.h#L20) · [`register_existing_threads` 30](../classifier/mysql/mysql_classifier.h#L30) |
+| [classifier/mysql/mysql.cpp](../classifier/mysql/mysql.cpp) | [`check` 28](../classifier/mysql/mysql.cpp#L28) · [`read_config` 34](../classifier/mysql/mysql.cpp#L34) · [`configure_bpf` 62](../classifier/mysql/mysql.cpp#L62) · [`pin_maps` 82](../classifier/mysql/mysql.cpp#L82) · [`checked_link` 100](../classifier/mysql/mysql.cpp#L100) · [`attach_uprobe` 107](../classifier/mysql/mysql.cpp#L107) · [`attach_probes` 116](../classifier/mysql/mysql.cpp#L116) · [`wait_for_exit` 134](../classifier/mysql/mysql.cpp#L134) · [`main` 142](../classifier/mysql/mysql.cpp#L142) |
+| [classifier/mysql/mysql_classifier.h](../classifier/mysql/mysql_classifier.h) | [`mysql_type` 7](../classifier/mysql/mysql_classifier.h#L7) · [`mysql_config` 20](../classifier/mysql/mysql_classifier.h#L20) · [`register_existing_threads` 31](../classifier/mysql/mysql_classifier.h#L31) |
 | [classifier/mysql/mysql_init.cpp](../classifier/mysql/mysql_init.cpp) | [`mysql_thread_type` 11](../classifier/mysql/mysql_init.cpp#L11) · [`register_existing_threads` 31](../classifier/mysql/mysql_init.cpp#L31) |
 ### collector
 
@@ -1037,19 +1040,14 @@ CPU 需要下一项工作时，dispatch 比较类别、同类队首和原线程
 
 | 文件 | 结构、表或函数所在行 |
 |---|---|
-| [scheduler/bpf/class_policy.bpf.h](../scheduler/bpf/class_policy.bpf.h) | [`class_decision` 7](../scheduler/bpf/class_policy.bpf.h#L7) · [`decide_class` 14](../scheduler/bpf/class_policy.bpf.h#L14) · [`head_vruntime` 45](../scheduler/bpf/class_policy.bpf.h#L45) · [`arbitrate_cpu` 56](../scheduler/bpf/class_policy.bpf.h#L56) · [`start_slice` 105](../scheduler/bpf/class_policy.bpf.h#L105) |
-| [scheduler/bpf/cpu_queue.bpf.h](../scheduler/bpf/cpu_queue.bpf.h) | [`cpu_load` 7](../scheduler/bpf/cpu_queue.bpf.h#L7) · [`migration_cost` 15](../scheduler/bpf/cpu_queue.bpf.h#L15) · [`batch_pick_cpu` 23](../scheduler/bpf/cpu_queue.bpf.h#L23) · [`empty_cpu` 50](../scheduler/bpf/cpu_queue.bpf.h#L50) · [`sched_select_cpu` 58](../scheduler/bpf/cpu_queue.bpf.h#L58) · [`sched_enqueue` 85](../scheduler/bpf/cpu_queue.bpf.h#L85) |
-| [scheduler/bpf/dispatch.bpf.h](../scheduler/bpf/dispatch.bpf.h) | [`steal_task` 7](../scheduler/bpf/dispatch.bpf.h#L7) · [`try_keep_running` 35](../scheduler/bpf/dispatch.bpf.h#L35) · [`count_depth` 76](../scheduler/bpf/dispatch.bpf.h#L76) · [`sched_dispatch` 90](../scheduler/bpf/dispatch.bpf.h#L90) |
-| [scheduler/bpf/runtime.bpf.h](../scheduler/bpf/runtime.bpf.h) | [`weighted_time` 7](../scheduler/bpf/runtime.bpf.h#L7) · [`class_weight` 13](../scheduler/bpf/runtime.bpf.h#L13) · [`base_slice` 19](../scheduler/bpf/runtime.bpf.h#L19) · [`activate_class` 25](../scheduler/bpf/runtime.bpf.h#L25) · [`reset_batch_epoch` 35](../scheduler/bpf/runtime.bpf.h#L35) · [`rebase_vruntime` 42](../scheduler/bpf/runtime.bpf.h#L42) · [`batch_start_epoch` 80](../scheduler/bpf/runtime.bpf.h#L80) · [`charge_batch` 99](../scheduler/bpf/runtime.bpf.h#L99) · [`charge_runtime` 111](../scheduler/bpf/runtime.bpf.h#L111) · [`advance_task_vtime` 138](../scheduler/bpf/runtime.bpf.h#L138) |
+| [scheduler/bpf/class_policy.bpf.h](../scheduler/bpf/class_policy.bpf.h) | [`class_decision` 7](../scheduler/bpf/class_policy.bpf.h#L7) · [`batch_protection` 14](../scheduler/bpf/class_policy.bpf.h#L14) · [`decide_class` 20](../scheduler/bpf/class_policy.bpf.h#L20) · [`head_vruntime` 69](../scheduler/bpf/class_policy.bpf.h#L69) · [`arbitrate_cpu` 80](../scheduler/bpf/class_policy.bpf.h#L80) · [`start_slice` 139](../scheduler/bpf/class_policy.bpf.h#L139) |
+| [scheduler/bpf/cpu_queue.bpf.h](../scheduler/bpf/cpu_queue.bpf.h) | [`cpu_load` 7](../scheduler/bpf/cpu_queue.bpf.h#L7) · [`migration_cost` 16](../scheduler/bpf/cpu_queue.bpf.h#L16) · [`batch_pick_cpu` 24](../scheduler/bpf/cpu_queue.bpf.h#L24) · [`empty_cpu` 51](../scheduler/bpf/cpu_queue.bpf.h#L51) · [`sched_select_cpu` 59](../scheduler/bpf/cpu_queue.bpf.h#L59) · [`sched_enqueue` 86](../scheduler/bpf/cpu_queue.bpf.h#L86) |
+| [scheduler/bpf/dispatch.bpf.h](../scheduler/bpf/dispatch.bpf.h) | [`steal_task` 7](../scheduler/bpf/dispatch.bpf.h#L7) · [`try_keep_running` 35](../scheduler/bpf/dispatch.bpf.h#L35) · [`count_depth` 79](../scheduler/bpf/dispatch.bpf.h#L79) · [`sched_dispatch` 93](../scheduler/bpf/dispatch.bpf.h#L93) |
+| [scheduler/bpf/runtime.bpf.h](../scheduler/bpf/runtime.bpf.h) | [`weighted_time` 7](../scheduler/bpf/runtime.bpf.h#L7) · [`class_weight` 13](../scheduler/bpf/runtime.bpf.h#L13) · [`base_slice` 19](../scheduler/bpf/runtime.bpf.h#L19) · [`activate_class` 25](../scheduler/bpf/runtime.bpf.h#L25) · [`reset_batch_epoch` 37](../scheduler/bpf/runtime.bpf.h#L37) · [`rebase_vruntime` 44](../scheduler/bpf/runtime.bpf.h#L44) · [`batch_start_epoch` 82](../scheduler/bpf/runtime.bpf.h#L82) · [`charge_batch` 101](../scheduler/bpf/runtime.bpf.h#L101) · [`charge_runtime` 113](../scheduler/bpf/runtime.bpf.h#L113) · [`advance_task_vtime` 146](../scheduler/bpf/runtime.bpf.h#L146) |
 | [scheduler/bpf/sched_main.bpf.c](../scheduler/bpf/sched_main.bpf.c) | [`sched_init` 8](../scheduler/bpf/sched_main.bpf.c#L8) · [`sched_init_task` 24](../scheduler/bpf/sched_main.bpf.c#L24) · [`sched_enable` 31](../scheduler/bpf/sched_main.bpf.c#L31) · [`sched_runnable` 40](../scheduler/bpf/sched_main.bpf.c#L40) · [`sched_running` 53](../scheduler/bpf/sched_main.bpf.c#L53) · [`sched_tick` 94](../scheduler/bpf/sched_main.bpf.c#L94) · [`sched_stopping` 122](../scheduler/bpf/sched_main.bpf.c#L122) · [`sched_quiescent` 139](../scheduler/bpf/sched_main.bpf.c#L139) · [`sched_exit` 157](../scheduler/bpf/sched_main.bpf.c#L157) · [`appsched` 165](../scheduler/bpf/sched_main.bpf.c#L165) |
-| [scheduler/bpf/sched_state.bpf.h](../scheduler/bpf/sched_state.bpf.h) | [`task_ctx` 18](../scheduler/bpf/sched_state.bpf.h#L18) · [`task_storage` 39](../scheduler/bpf/sched_state.bpf.h#L39) · [`cpu_ctxs` 46](../scheduler/bpf/sched_state.bpf.h#L46) · [`sched_stats` 54](../scheduler/bpf/sched_state.bpf.h#L54) · [`task_state` 57](../scheduler/bpf/sched_state.bpf.h#L57) · [`cpu_state` 63](../scheduler/bpf/sched_state.bpf.h#L63) · [`stats` 69](../scheduler/bpf/sched_state.bpf.h#L69) · [`sched_requests` 81](../scheduler/bpf/sched_state.bpf.h#L81) · [`decisions` 84](../scheduler/bpf/sched_state.bpf.h#L84) · [`task_source` 106](../scheduler/bpf/sched_state.bpf.h#L106) · [`sched_class` 114](../scheduler/bpf/sched_state.bpf.h#L114) · [`dsq_id` 120](../scheduler/bpf/sched_state.bpf.h#L120) · [`queued` 126](../scheduler/bpf/sched_state.bpf.h#L126) · [`min_ns` 133](../scheduler/bpf/sched_state.bpf.h#L133) |
+| [scheduler/bpf/sched_state.bpf.h](../scheduler/bpf/sched_state.bpf.h) | [`task_ctx` 18](../scheduler/bpf/sched_state.bpf.h#L18) · [`task_storage` 39](../scheduler/bpf/sched_state.bpf.h#L39) · [`cpu_ctxs` 46](../scheduler/bpf/sched_state.bpf.h#L46) · [`sched_stats` 54](../scheduler/bpf/sched_state.bpf.h#L54) · [`task_state` 57](../scheduler/bpf/sched_state.bpf.h#L57) · [`cpu_state` 63](../scheduler/bpf/sched_state.bpf.h#L63) · [`stats` 69](../scheduler/bpf/sched_state.bpf.h#L69) · [`sched_requests` 81](../scheduler/bpf/sched_state.bpf.h#L81) · [`decisions` 84](../scheduler/bpf/sched_state.bpf.h#L84) · [`task_source` 106](../scheduler/bpf/sched_state.bpf.h#L106) · [`sched_class` 114](../scheduler/bpf/sched_state.bpf.h#L114) · [`running_class` 120](../scheduler/bpf/sched_state.bpf.h#L120) · [`dsq_id` 126](../scheduler/bpf/sched_state.bpf.h#L126) · [`queued` 132](../scheduler/bpf/sched_state.bpf.h#L132) · [`min_ns` 139](../scheduler/bpf/sched_state.bpf.h#L139) |
 | [scheduler/bpf/scx.bpf.h](../scheduler/bpf/scx.bpf.h) | [`sched_ext_entity` 11](../scheduler/bpf/scx.bpf.h#L11) · [`sched_entity` 19](../scheduler/bpf/scx.bpf.h#L19) · [`cpumask` 24](../scheduler/bpf/scx.bpf.h#L24) · [`task_struct` 29](../scheduler/bpf/scx.bpf.h#L29) · [`scx_exit_info` 38](../scheduler/bpf/scx.bpf.h#L38) · [`sched_ext_ops` 46](../scheduler/bpf/scx.bpf.h#L46) · [`bpf_iter_scx_dsq` 65](../scheduler/bpf/scx.bpf.h#L65) |
-| [scheduler/policy.cpp](../scheduler/policy.cpp) | [`ns` 9](../scheduler/policy.cpp#L9) · [`read_policy` 14](../scheduler/policy.cpp#L14) · [`apply_policy` 45](../scheduler/policy.cpp#L45) |
-| [scheduler/scheduler.cpp](../scheduler/scheduler.cpp) | [`check` 23](../scheduler/scheduler.cpp#L23) · [`thread_map_path` 29](../scheduler/scheduler.cpp#L29) · [`thread_map_id` 40](../scheduler/scheduler.cpp#L40) · [`bind_stats` 57](../scheduler/scheduler.cpp#L57) · [`cpu_property` 81](../scheduler/scheduler.cpp#L81) · [`init_cpus` 87](../scheduler/scheduler.cpp#L87) · [`wait_for_exit` 112](../scheduler/scheduler.cpp#L112) · [`print_stats` 125](../scheduler/scheduler.cpp#L125) · [`main` 156](../scheduler/scheduler.cpp#L156) |
-| [scheduler/scheduler.h](../scheduler/scheduler.h) | [`sched_class_id` 7](../scheduler/scheduler.h#L7) · [`sched_source` 14](../scheduler/scheduler.h#L14) · [`sched_policy` 20](../scheduler/scheduler.h#L20) · [`cpu_class_ctx` 39](../scheduler/scheduler.h#L39) · [`cpu_ctx` 45](../scheduler/scheduler.h#L45) · [`source_stats` 57](../scheduler/scheduler.h#L57) · [`sched_stats` 64](../scheduler/scheduler.h#L64) · [`request_decisions` 85](../scheduler/scheduler.h#L85) · [`read_policy` 99](../scheduler/scheduler.h#L99) · [`apply_policy` 102](../scheduler/scheduler.h#L102) |
-### results
-
-| 文件 | 结构、表或函数所在行 |
-|---|---|
-| [results/load_calibration_kvm/analyze.py](../results/load_calibration_kvm/analyze.py) | [`quantile` 11](../results/load_calibration_kvm/analyze.py#L11) · [`rate_metrics` 16](../results/load_calibration_kvm/analyze.py#L16) · [`load_cpu` 46](../results/load_calibration_kvm/analyze.py#L46) · [`read` 47](../results/load_calibration_kvm/analyze.py#L47) · [`scheduling_metrics` 65](../results/load_calibration_kvm/analyze.py#L65) · [`redo` 66](../results/load_calibration_kvm/analyze.py#L66) · [`group` 78](../results/load_calibration_kvm/analyze.py#L78) · [`status` 127](../results/load_calibration_kvm/analyze.py#L127) · [`read_batch` 141](../results/load_calibration_kvm/analyze.py#L141) |
-| [results/mix_priority_kvm_3200_11/analyze.py](../results/mix_priority_kvm_3200_11/analyze.py) | [`percentile` 14](../results/mix_priority_kvm_3200_11/analyze.py#L14) · [`metrics` 19](../results/mix_priority_kvm_3200_11/analyze.py#L19) · [`response` 22](../results/mix_priority_kvm_3200_11/analyze.py#L22) · [`save` 40](../results/mix_priority_kvm_3200_11/analyze.py#L40) · [`read_tasks` 47](../results/mix_priority_kvm_3200_11/analyze.py#L47) · [`diagnostic` 63](../results/mix_priority_kvm_3200_11/analyze.py#L63) · [`lines` 64](../results/mix_priority_kvm_3200_11/analyze.py#L64) · [`innodb` 67](../results/mix_priority_kvm_3200_11/analyze.py#L67) · [`cpu` 70](../results/mix_priority_kvm_3200_11/analyze.py#L70) · [`schedstat` 75](../results/mix_priority_kvm_3200_11/analyze.py#L75) · [`one_second` 118](../results/mix_priority_kvm_3200_11/analyze.py#L118) |
+| [scheduler/policy.cpp](../scheduler/policy.cpp) | [`ns` 9](../scheduler/policy.cpp#L9) · [`read_policy` 14](../scheduler/policy.cpp#L14) · [`apply_policy` 61](../scheduler/policy.cpp#L61) |
+| [scheduler/scheduler.cpp](../scheduler/scheduler.cpp) | [`check` 23](../scheduler/scheduler.cpp#L23) · [`thread_map_path` 29](../scheduler/scheduler.cpp#L29) · [`thread_map_id` 40](../scheduler/scheduler.cpp#L40) · [`bind_stats` 57](../scheduler/scheduler.cpp#L57) · [`cpu_property` 81](../scheduler/scheduler.cpp#L81) · [`init_cpus` 87](../scheduler/scheduler.cpp#L87) · [`wait_for_exit` 112](../scheduler/scheduler.cpp#L112) · [`print_stats` 125](../scheduler/scheduler.cpp#L125) · [`print_service` 156](../scheduler/scheduler.cpp#L156) · [`main` 169](../scheduler/scheduler.cpp#L169) |
+| [scheduler/scheduler.h](../scheduler/scheduler.h) | [`sched_class_id` 7](../scheduler/scheduler.h#L7) · [`sched_source` 14](../scheduler/scheduler.h#L14) · [`sched_policy` 22](../scheduler/scheduler.h#L22) · [`cpu_class_ctx` 44](../scheduler/scheduler.h#L44) · [`cpu_ctx` 50](../scheduler/scheduler.h#L50) · [`source_stats` 63](../scheduler/scheduler.h#L63) · [`sched_stats` 70](../scheduler/scheduler.h#L70) · [`request_decisions` 91](../scheduler/scheduler.h#L91) · [`read_policy` 105](../scheduler/scheduler.h#L105) · [`apply_policy` 108](../scheduler/scheduler.h#L108) |
+| [scheduler/service.h](../scheduler/service.h) | [`SERVICE_SCALE` 7](../scheduler/service.h#L7) · [`service_account` 10](../scheduler/service.h#L10) · [`service_begin` 22](../scheduler/service.h#L22) · [`repay_service` 30](../scheduler/service.h#L30) · [`service_change` 41](../scheduler/service.h#L41) · [`shared_runtime` 48](../scheduler/service.h#L48) · [`account_service` 57](../scheduler/service.h#L57) · [`batch_due` 77](../scheduler/service.h#L77) |

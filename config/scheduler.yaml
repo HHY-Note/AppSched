@@ -7,8 +7,8 @@ classifier:
 latency:
   weight: 200                # 响应型权重
   slice_us: 1000             # 基础时间片
-  burst_us: 2000             # 有竞争时连续续跑的预算
-  max_debt_us: 1000          # 允许领先 BATCH 的虚拟运行时间
+  burst_us: 2000             # 连续续跑额度，启用 service 后仅有同类排队时限制
+  max_debt_us: 1000          # 默认加权模式的虚拟时间领先上限
 
 batch:
   weight: 100                   # 吞吐型、普通型和未登记线程共享
@@ -24,3 +24,11 @@ balance:
   same_llc_us: 250           # 同一末级缓存内的迁移代价
   same_node_us: 500          # 同一 NUMA 节点内跨缓存的迁移代价
   remote_node_us: 1000       # 跨 NUMA 节点的迁移代价
+
+# 默认按加权虚拟时间调度。取消以下五行的注释并重启调度器，启用每核固定服务预算。
+# 两类份额均须为正，合计 10000。权重只决定短期偏好，基础时间片仍按上方配置。
+# service:
+#   latency: 6667        # 响应型的竞争份额
+#   batch: 3333          # 吞吐型、普通型和未登记线程共享的竞争份额
+#   preference_us: 2000  # 根据权重差计算短期优先幅度的基数
+#   history_us: 5000     # 每核保留的服务差额上限

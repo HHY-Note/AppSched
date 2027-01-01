@@ -152,6 +152,19 @@ void print_stats(int fd, int count) {
 
 }    // namespace
 
+// 卸载后逐核核对实际运行、共同竞争、边界不确定的服务量。
+static void print_service(int fd, int count) {
+    for (int id = 0; id < count; ++id) {
+        cpu_ctx cpu{};    // 挂载已结束，读取最后一次完整结算
+        check(bpf_map_lookup_elem(fd, &id, &cpu), "读取竞争服务");
+        const auto &s = cpu.service;    // 先输出差额，再按 LATENCY 和 BATCH 输出运行、竞争、未确认和选择次数
+        std::cout << "service " << id << ' ' << s.excess;
+        for (int i = 0; i < CLASS_NR; ++i)
+            std::cout << ' ' << s.served[i] << ' ' << s.contested[i] << ' ' << s.uncertain[i] << ' ' << s.choices[i];
+        std::cout << '\n';
+    }
+}
+
 // 加载固定策略，挂载 struct_ops。链接释放后恢复内核默认调度。
 int main(int argc, char **argv) {
     if (argc != 2) {
@@ -192,6 +205,8 @@ int main(int argc, char **argv) {
         wait_for_exit(*bpf, mask, path, map_id);
         link.reset();
         print_stats(bpf_map__fd(bpf->maps.sched_stats), count);
+        if (policy.latency_share)
+            print_service(bpf_map__fd(bpf->maps.cpu_ctxs), count);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

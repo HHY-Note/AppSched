@@ -16,13 +16,31 @@ static __always_inline __u64 batch_protection(const struct cpu_ctx *cpu)
     return cpu->running_source == TASK_THROUGHPUT ? 0 : policy.batch_min_run_ns;
 }
 
-// 比较两类虚拟时间。elapsed 只用于预估尚未结算的当前运行段。
+// 双类竞争时按配置比较实际服务差额或原虚拟时间。试算不会写回差额。
 static __always_inline struct class_decision decide_class(const struct cpu_ctx *cpu, __u32 current,
-                                                         __u64 elapsed, bool latency, bool batch)
+                                                         __u64 elapsed, bool latency, bool batch, __u64 shared)
 {
     struct class_decision d = { latency ? CLASS_LATENCY : CLASS_BATCH, false, ~0ULL };    // 单类直接运行
     if (!latency || !batch)
         return d;
+
+    if (policy.latency_share) {
+        __s64 excess = cpu->service.excess;    // 尚未切出的片段仅在本次决策中估算
+        if (current < CLASS_NR)
+            excess += service_change(current, shared, policy.latency_share);
+        __u64 protect = batch_protection(cpu);    // 普通后台保留原来的运行保护
+        if (batch_due(excess, policy.service_bias_ns)) {
+            d.winner = CLASS_BATCH;
+        } else if (current == CLASS_BATCH && cpu->batch_service_since_latency + elapsed < protect) {
+            d.winner = CLASS_BATCH;
+            d.protected_run = true;
+            d.budget = protect - cpu->batch_service_since_latency - elapsed;
+            return d;
+        }
+        // 长期份额只影响类别选择。竞争时最多运行一个原有基础片，再比较两类服务。
+        d.budget = base_slice(d.winner);
+        return d;
+    }
 
     __u64 vl = cpu->entity[CLASS_LATENCY].vruntime;    // 响应型累计虚拟时间
     __u64 vb = cpu->entity[CLASS_BATCH].vruntime;      // BATCH 累计虚拟时间
@@ -68,15 +86,25 @@ static __always_inline void arbitrate_cpu(struct cpu_ctx *cpu, __u32 id, __u32 i
     // 两类候选均包括当前线程、刚入队的线程和已经在等待的线程。
     bool latency = current == CLASS_LATENCY || incoming == CLASS_LATENCY || queued(id, CLASS_LATENCY);
     bool batch = current == CLASS_BATCH || incoming == CLASS_BATCH || queued(id, CLASS_BATCH);
-    struct class_decision d = decide_class(cpu, current, elapsed, latency, batch);    // 类间仲裁
+    bpf_rcu_read_lock();
+    struct task_struct *curr = scx_bpf_cpu_curr(id);    // 目标 CPU 正在执行的线程
+    __u64 shared = 0;    // 当前运行段与另一类就绪时间重叠的部分
+    if (policy.latency_share && curr && latency && batch) {
+        __u64 total = curr->se.sum_exec_runtime;    // 另一类刚到达，不追溯此前的独占时间
+        __u64 now = cpu->running_since + elapsed;    // 与本次入队判定共用一个时间戳
+        if (!cpu->service.shared) {
+            service_begin(&cpu->service, total, true);
+            cpu->service.arrival = now;
+        }
+        shared = shared_runtime(&cpu->service, total, now);
+    }
+    struct class_decision d = decide_class(cpu, current, elapsed, latency, batch, shared);    // 类间仲裁
     __u64 budget = d.winner == current ? d.budget : 0;                                // 零表示请求本次让行
 
     __u64 batch_head = incoming == CLASS_BATCH ? key : ~0ULL;    // 刚入队和已等待线程中较小的排序键
     if (current == CLASS_BATCH && budget && queued(id, CLASS_BATCH))
         batch_head = min_ns(batch_head, head_vruntime(dsq_id(id, CLASS_BATCH)));
 
-    bpf_rcu_read_lock();
-    struct task_struct *curr = scx_bpf_cpu_curr(id);    // 目标 CPU 当前执行的线程
     if (curr && budget && current == CLASS_BATCH && batch_head != ~0ULL) {
         struct task_ctx *task = task_state(curr);    // 与新加入的同类线程比较进度
         if (task) {
@@ -114,8 +142,11 @@ static __always_inline void start_slice(struct task_struct *p, struct task_ctx *
     __u32 cls = sched_class(task->source);                                                         // 当前运行类别
     __u64 slice = cls == CLASS_LATENCY ? policy.latency_slice_ns : batch_start_epoch(task, id);    // 线程额度
     // 派发到运行之间可能已有新的竞争者。
-    struct class_decision d = decide_class(cpu, cls, 0, cls == CLASS_LATENCY || queued(id, CLASS_LATENCY),
-                                           cls == CLASS_BATCH || queued(id, CLASS_BATCH));
+    bool other = queued(id, cls ^ 1) != 0;    // 迁移后只认目标 CPU 当前的竞争者
+    if (policy.latency_share)
+        service_begin(&cpu->service, p->se.sum_exec_runtime, other);
+    struct class_decision d = decide_class(cpu, cls, 0, cls == CLASS_LATENCY || other,
+                                           cls == CLASS_BATCH || other, 0);
     if (d.winner == cls)
         slice = min_ns(slice, d.budget);
     else

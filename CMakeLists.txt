@@ -112,7 +112,7 @@ endif()
 
 if(APPSCHED_BUILD_SCHEDULER)
     set(sched_dir scheduler/bpf)
-    appsched_bpf(sched_main ${sched_dir}/sched_main.bpf.c scheduler/scheduler.h
+    appsched_bpf(sched_main ${sched_dir}/sched_main.bpf.c scheduler/scheduler.h scheduler/service.h
                  common/task.h common/thread_map.bpf.h ${context_headers} ${sched_dir}/scx.bpf.h
                  ${sched_dir}/sched_state.bpf.h ${sched_dir}/runtime.bpf.h
                  ${sched_dir}/class_policy.bpf.h ${sched_dir}/cpu_queue.bpf.h
